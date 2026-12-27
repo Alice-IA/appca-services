@@ -1,0 +1,18 @@
+{
+  "name": "Appca Scan",
+  "short_name": "Appca Scan",
+  "description": "Portal móvil de caja para empleados de Appca Loyalty",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f1f3",
+  "theme_color": "#17171d",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

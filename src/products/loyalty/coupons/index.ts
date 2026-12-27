@@ -1,0 +1,15 @@
+export {
+  PROMOTION_BENEFIT_TYPES,
+  claimCouponRequestSchema,
+  claimPromotionCoupon,
+  formatBenefitSummary,
+  getPublicCouponByToken,
+  promotionConfigSchema,
+  redeemCouponRequestSchema,
+  redeemPromotionOrCoupon,
+  validateCouponRequestSchema,
+  validateScannedCoupon,
+  type CouponAllocationMode,
+  type PromotionBenefitType,
+  type ValidatedCouponSummary,
+} from "@/lib/features/coupons/coupon-engine-service";

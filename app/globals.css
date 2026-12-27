@@ -1,0 +1,465 @@
+@import "tailwindcss";
+
+:root {
+  --background: #fbf4f6;
+  --foreground: #17171d;
+  --accent: #c84b28;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-accent: var(--accent);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+html,
+body {
+  background-color: var(--background);
+  color: var(--foreground);
+}
+
+body {
+  font-family: var(--font-geist-sans), -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.hero-viewport {
+  container-type: size;
+}
+
+.hero-stage {
+  container-type: inline-size;
+  aspect-ratio: 4 / 3;
+  height: clamp(100cqh, calc(100cqw * 3 / 4), 108cqh);
+  width: auto;
+}
+
+.hero-photo-mask {
+  mask-image: linear-gradient(to right, transparent 0%, black 6.5%, black 100%);
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, black 6.5%, black 100%);
+}
+
+/* 3D Y-Axis Flip Card for "Elige tu mecánica" */
+.mechanic-card-scene {
+  perspective: 1000px;
+}
+
+.mechanic-card-inner {
+  transform-style: preserve-3d;
+  transition: transform 0.72s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+}
+
+.mechanic-card-scene:hover .mechanic-card-inner,
+.mechanic-card-scene:focus-visible .mechanic-card-inner {
+  transform: rotateY(180deg) translateZ(8px);
+}
+
+.mechanic-card-face {
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.mechanic-card-back {
+  transform: rotateY(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mechanic-card-inner {
+    transition: none;
+  }
+}
+
+/* ============================================================================
+   Pulso 3D Looping Self-Typing + Pulsing "o" Animation
+   Cycle: 8s continuous loop
+   - 0%..28%:   P -> u -> l -> s -> o flip-type into place in 3D space
+   - 30%..82%:  "o" beats 3 times with 3D pop + coral pulse aura
+   - 85%..95%:  Smooth 3D wave fold-out before next cycle
+   ============================================================================ */
+
+.pulso-3d-scene {
+  --pulso-cycle: 8s;
+  perspective: 780px;
+  perspective-origin: 48% 52%;
+}
+
+.pulso-3d-stage {
+  transform-style: preserve-3d;
+  animation: pulso-stage-float var(--pulso-cycle) ease-in-out infinite;
+}
+
+.pulso-3d-letter {
+  transform-style: preserve-3d;
+  transform-origin: 50% 62%;
+  will-change: transform, opacity;
+}
+
+.pulso-3d-letter-o {
+  transform-origin: 50% 71.3%;
+}
+
+.pulso-3d-layer {
+  backface-visibility: visible;
+  pointer-events: none;
+}
+
+.pulso-3d-face {
+  transform: translateZ(0px);
+  color: #14151a;
+}
+
+.pulso-3d-depth-1 {
+  transform: translateZ(-1.8px);
+  color: #2b2c36;
+}
+
+.pulso-3d-depth-2 {
+  transform: translateZ(-3.6px);
+  color: #424452;
+}
+
+.pulso-3d-depth-3 {
+  transform: translateZ(-5.4px);
+  color: #5b5d6e;
+}
+
+.pulso-3d-shadow {
+  transform: translate3d(2.5px, 4px, -9px);
+  color: rgba(20, 21, 26, 0.14);
+  filter: blur(2.4px);
+}
+
+.pulso-3d-letter-p {
+  animation: pulso-type-p var(--pulso-cycle) cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.pulso-3d-letter-u {
+  animation: pulso-type-u var(--pulso-cycle) cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.pulso-3d-letter-l {
+  animation: pulso-type-l var(--pulso-cycle) cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.pulso-3d-letter-s {
+  animation: pulso-type-s var(--pulso-cycle) cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.pulso-3d-letter-o {
+  animation: pulso-type-o var(--pulso-cycle) cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.pulso-o-face {
+  animation: pulso-o-color var(--pulso-cycle) ease-in-out infinite;
+}
+
+.pulso-o-depth {
+  animation: pulso-o-depth-color var(--pulso-cycle) ease-in-out infinite;
+}
+
+.pulso-o-shadow {
+  animation: pulso-o-shadow-color var(--pulso-cycle) ease-in-out infinite;
+}
+
+.pulso-o-ring {
+  border: 2px solid rgba(217, 79, 38, 0.55);
+  box-shadow: 0 0 18px rgba(217, 79, 38, 0.28);
+  transform: translate(-50%, -50%) translateZ(-4px) scale(0.55);
+  opacity: 0;
+  animation: pulso-o-ring-wave var(--pulso-cycle) ease-out infinite;
+}
+
+@keyframes pulso-stage-float {
+  0%,
+  100% {
+    transform: rotateX(7deg) rotateY(-10deg);
+  }
+  28% {
+    transform: rotateX(4deg) rotateY(-6deg);
+  }
+  58% {
+    transform: rotateX(-3deg) rotateY(8deg);
+  }
+  84% {
+    transform: rotateX(5deg) rotateY(-5deg);
+  }
+}
+
+@keyframes pulso-type-p {
+  0%,
+  2% {
+    opacity: 0;
+    transform: translate3d(-8px, -10px, -28px) rotateX(-78deg) rotateY(-38deg) scale(0.75);
+  }
+  8% {
+    opacity: 1;
+    transform: translate3d(0, 0, 6px) rotateX(6deg) rotateY(4deg) scale(1.03);
+  }
+  11%,
+  85% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotateX(0deg) rotateY(0deg) scale(1);
+  }
+  91%,
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 8px, -22px) rotateX(68deg) rotateY(16deg) scale(0.82);
+  }
+}
+
+@keyframes pulso-type-u {
+  0%,
+  7% {
+    opacity: 0;
+    transform: translate3d(-8px, -10px, -28px) rotateX(-78deg) rotateY(-38deg) scale(0.75);
+  }
+  13% {
+    opacity: 1;
+    transform: translate3d(0, 0, 6px) rotateX(6deg) rotateY(4deg) scale(1.03);
+  }
+  16%,
+  86.5% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotateX(0deg) rotateY(0deg) scale(1);
+  }
+  92.5%,
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 8px, -22px) rotateX(68deg) rotateY(16deg) scale(0.82);
+  }
+}
+
+@keyframes pulso-type-l {
+  0%,
+  12% {
+    opacity: 0;
+    transform: translate3d(-6px, -12px, -28px) rotateX(-78deg) rotateY(-35deg) scale(0.75);
+  }
+  17.5% {
+    opacity: 1;
+    transform: translate3d(0, 0, 6px) rotateX(6deg) rotateY(4deg) scale(1.03);
+  }
+  20.5%,
+  88% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotateX(0deg) rotateY(0deg) scale(1);
+  }
+  94%,
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 8px, -22px) rotateX(68deg) rotateY(16deg) scale(0.82);
+  }
+}
+
+@keyframes pulso-type-s {
+  0%,
+  16.5% {
+    opacity: 0;
+    transform: translate3d(-8px, -10px, -28px) rotateX(-78deg) rotateY(-38deg) scale(0.75);
+  }
+  22.5% {
+    opacity: 1;
+    transform: translate3d(0, 0, 6px) rotateX(6deg) rotateY(4deg) scale(1.03);
+  }
+  25.5%,
+  89.5% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotateX(0deg) rotateY(0deg) scale(1);
+  }
+  95.5%,
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 8px, -22px) rotateX(68deg) rotateY(16deg) scale(0.82);
+  }
+}
+
+/* "o" types in, then stays pulsing with 3 crisp 3D heartbeat pulses before folding out */
+@keyframes pulso-type-o {
+  0%,
+  21% {
+    opacity: 0;
+    transform: translate3d(-8px, -10px, -28px) rotateX(-78deg) rotateY(-38deg) scale(0.75);
+  }
+  27% {
+    opacity: 1;
+    transform: translate3d(0, 0, 8px) rotateX(6deg) rotateY(4deg) scale(1.04);
+  }
+  30%,
+  33% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotateX(0deg) rotateY(0deg) scale(1);
+  }
+  /* Heartbeat 1 */
+  36.5% {
+    opacity: 1;
+    transform: translate3d(0, 0, 20px) rotateX(4deg) rotateY(-8deg) scale(1.18);
+  }
+  40.5% {
+    opacity: 1;
+    transform: translate3d(0, 0, 2px) rotateX(0deg) rotateY(0deg) scale(0.98);
+  }
+  43% {
+    opacity: 1;
+    transform: translate3d(0, 0, 11px) rotateX(2deg) rotateY(-4deg) scale(1.09);
+  }
+  47%,
+  50% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotateX(0deg) rotateY(0deg) scale(1);
+  }
+  /* Heartbeat 2 */
+  53.5% {
+    opacity: 1;
+    transform: translate3d(0, 0, 20px) rotateX(-4deg) rotateY(8deg) scale(1.18);
+  }
+  57.5% {
+    opacity: 1;
+    transform: translate3d(0, 0, 2px) rotateX(0deg) rotateY(0deg) scale(0.98);
+  }
+  60% {
+    opacity: 1;
+    transform: translate3d(0, 0, 11px) rotateX(-2deg) rotateY(4deg) scale(1.09);
+  }
+  64%,
+  67% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotateX(0deg) rotateY(0deg) scale(1);
+  }
+  /* Heartbeat 3 */
+  70.5% {
+    opacity: 1;
+    transform: translate3d(0, 0, 20px) rotateX(4deg) rotateY(-6deg) scale(1.18);
+  }
+  74.5% {
+    opacity: 1;
+    transform: translate3d(0, 0, 2px) rotateX(0deg) rotateY(0deg) scale(0.98);
+  }
+  77% {
+    opacity: 1;
+    transform: translate3d(0, 0, 11px) rotateX(2deg) rotateY(-3deg) scale(1.09);
+  }
+  81.5%,
+  91% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) rotateX(0deg) rotateY(0deg) scale(1);
+  }
+  96.5%,
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 8px, -22px) rotateX(68deg) rotateY(16deg) scale(0.82);
+  }
+}
+
+@keyframes pulso-o-color {
+  0%,
+  33%,
+  47%,
+  50%,
+  64%,
+  67%,
+  81.5%,
+  100% {
+    color: #14151a;
+  }
+  36.5%,
+  53.5%,
+  70.5% {
+    color: #d94f26;
+  }
+  43%,
+  60%,
+  77% {
+    color: #c84b28;
+  }
+}
+
+@keyframes pulso-o-depth-color {
+  0%,
+  33%,
+  47%,
+  50%,
+  64%,
+  67%,
+  81.5%,
+  100% {
+    color: #3a3c49;
+  }
+  36.5%,
+  43%,
+  53.5%,
+  60%,
+  70.5%,
+  77% {
+    color: #9e3518;
+  }
+}
+
+@keyframes pulso-o-shadow-color {
+  0%,
+  33%,
+  47%,
+  50%,
+  64%,
+  67%,
+  81.5%,
+  100% {
+    color: rgba(20, 21, 26, 0.14);
+  }
+  36.5%,
+  53.5%,
+  70.5% {
+    color: rgba(217, 79, 38, 0.34);
+  }
+}
+
+@keyframes pulso-o-ring-wave {
+  0%,
+  33.5%,
+  49.5%,
+  50.5%,
+  66.5%,
+  67.5%,
+  84%,
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) translateZ(-4px) scale(0.55);
+  }
+  35.5%,
+  52.5%,
+  69.5% {
+    opacity: 0.72;
+    transform: translate(-50%, -50%) translateZ(-4px) scale(0.88);
+  }
+  45%,
+  62%,
+  79% {
+    opacity: 0;
+    transform: translate(-50%, -50%) translateZ(-4px) scale(1.75);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulso-3d-stage,
+  .pulso-3d-letter,
+  .pulso-o-face,
+  .pulso-o-depth,
+  .pulso-o-shadow,
+  .pulso-o-ring {
+    animation: none !important;
+  }
+
+  .pulso-3d-letter {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  .pulso-o-ring {
+    display: none;
+  }
+}

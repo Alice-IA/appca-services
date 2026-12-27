@@ -1,0 +1,14 @@
+node_modules
+.next
+out
+build
+apps/*/.next
+apps/*/out
+apps/landing/public/images
+.git
+.env
+.env.*
+!.env.example
+coverage
+*.tsbuildinfo
+.DS_Store
