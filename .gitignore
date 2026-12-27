@@ -1,6 +1,8 @@
 node_modules/
 .next/
 out/
+apps/*/.next/
+apps/*/out/
 .env*
 !.env.example
 *.tsbuildinfo

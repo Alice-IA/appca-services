@@ -364,7 +364,7 @@ export function DashboardCardPreview({
                       className="font-mono text-[8px] font-bold"
                       style={{ color: draft.textColor }}
                     >
-                      PULSO
+                      APPCA
                     </span>
                   )}
                 </div>

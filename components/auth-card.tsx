@@ -3,10 +3,11 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
+import { AppcaWordmark } from "@/components/appca-wordmark";
 import { LanguageSwitcher } from "@/components/language-switcher";
 import { useLocale } from "@/components/locale-provider";
-import { PulsoWordmark } from "@/components/pulso-wordmark";
 import { apiRequest } from "@/lib/api/dashboard-client";
+import { getLandingUrl } from "@/lib/config/public-urls";
 import { isInsForgePublicConfigured } from "@/lib/insforge";
 import { AUTH_COPY, HERO_COPY } from "@/lib/translations";
 
@@ -189,23 +190,23 @@ export function AuthCard({
         }}
       />
 
-      {/* Minimal Header with clickable gray Pulso logo + EN | ES */}
+      {/* Minimal Header with clickable gray Appca logo + EN | ES */}
       <header className="relative z-20 flex w-full items-center justify-between px-6 pt-5 sm:px-10 sm:pt-6">
-        <Link
-          href="/"
+        <a
+          href={getLandingUrl()}
           aria-label={heroCopy.homeLogoLabel}
           className="inline-flex items-center text-[#17171d]/55 transition-colors duration-150 hover:text-[#17171d]/85 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d94f26]/40 rounded-[4px]"
         >
-          <PulsoWordmark className="h-[18px] w-auto sm:h-[19px]" />
-        </Link>
+          <AppcaWordmark className="h-[18px] w-auto sm:h-[19px]" />
+        </a>
 
         <div className="flex items-center gap-6">
-          <Link
-            href="/"
+          <a
+            href={getLandingUrl()}
             className="hidden text-[13.5px] font-medium text-[#17171d]/65 transition-colors hover:text-[#c84b28] sm:inline-block"
           >
             {copy.backToHome}
-          </Link>
+          </a>
           <LanguageSwitcher
             locale={locale}
             onChange={setLocale}
@@ -221,13 +222,13 @@ export function AuthCard({
             mode === "signup" ? "max-w-[500px]" : "max-w-[430px]"
           }`}
         >
-          {/* Eyebrow & Pulso branding */}
+          {/* Eyebrow & Appca branding */}
           <div className="mb-6">
             <p className="font-mono text-[11px] font-medium uppercase tracking-[0.14em] text-[#c84b28]">
               {copy.kicker}
             </p>
             <div className="mt-3">
-              <PulsoWordmark className="h-[26px] w-auto text-[#14151a]" />
+              <AppcaWordmark className="h-[26px] w-auto text-[#14151a]" />
             </div>
             <h1 className="mt-4 text-[24px] font-medium leading-[1.15] tracking-[-0.025em] text-[#17171d]">
               {mode === "login" ? copy.loginTitle : copy.signupTitle}

@@ -99,7 +99,7 @@ export const AUTH_COPY: Record<Locale, AuthCopy> = {
     loginTitle: "Inicia sesión",
     loginSubtitle: "Accede a tu panel de tarjetas digitales de fidelidad.",
     signupTitle: "Crea tu cuenta",
-    signupSubtitle: "Comienza a fidelizar clientes con Pulso en minutos.",
+    signupSubtitle: "Comienza a fidelizar clientes con Appca en minutos.",
     googleButton: "Continuar con Google",
     divider: "o con tu correo",
     emailLabel: "Correo electrónico",
@@ -132,7 +132,7 @@ export const AUTH_COPY: Record<Locale, AuthCopy> = {
       "Validación lista para conectar tu backend de autenticación.",
     signupSuccessTitle: "Cuenta creada",
     signupSuccessDesc:
-      "Tus datos están listos para registrarse en Pulso.",
+      "Tus datos están listos para registrarse en Appca.",
     googleSuccessTitle: "Google OAuth listo",
     googleSuccessDesc:
       "Flujo listo para conectar con tu proveedor de Google.",
@@ -144,7 +144,7 @@ export const AUTH_COPY: Record<Locale, AuthCopy> = {
     loginTitle: "Sign in",
     loginSubtitle: "Access your digital loyalty cards dashboard.",
     signupTitle: "Create your account",
-    signupSubtitle: "Start bringing customers back with Pulso in minutes.",
+    signupSubtitle: "Start bringing customers back with Appca in minutes.",
     googleButton: "Continue with Google",
     divider: "or with email",
     emailLabel: "Email address",
@@ -177,7 +177,7 @@ export const AUTH_COPY: Record<Locale, AuthCopy> = {
       "Form validated and ready to connect to your auth backend.",
     signupSuccessTitle: "Account created",
     signupSuccessDesc:
-      "Your details are ready to be registered with Pulso.",
+      "Your details are ready to be registered with Appca.",
     googleSuccessTitle: "Google OAuth ready",
     googleSuccessDesc:
       "Flow ready to connect to your Google auth provider.",

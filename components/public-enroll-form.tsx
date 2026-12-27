@@ -9,7 +9,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
-import { PulsoWordmark } from "@/components/pulso-wordmark";
+import { AppcaWordmark } from "@/components/appca-wordmark";
 import { apiRequest } from "@/lib/api/dashboard-client";
 
 interface PublicProgramInfo {
@@ -193,7 +193,7 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
     <main className="flex min-h-screen flex-col items-center justify-center bg-[#fbf4f6] px-4 py-10 text-[#17171d]">
       <div className="w-full max-w-[460px]">
         <div className="mb-6 flex justify-center">
-          <PulsoWordmark className="h-[20px] w-auto text-[#17171d]/80" />
+          <AppcaWordmark className="h-[20px] w-auto text-[#17171d]/80" />
         </div>
 
         {loading ? (

@@ -1,6 +1,6 @@
 import { createClient, type InsForgeClient } from "@insforge/sdk";
 import { createBrowserClient } from "@insforge/sdk/ssr";
-import { getInsForgePublicEnv } from "./env";
+import { getInsForgePublicEnv } from "./public-env";
 
 type BrowserSsrClient = ReturnType<typeof createBrowserClient>;
 

@@ -753,7 +753,7 @@ export function DashboardUsers({
                               title={
                                 enabled
                                   ? `Mover a ${b.name}`
-                                  : "Sucursal no habilitada en Pulso Loyalty. Actívala en Sucursales para asignar usuarios."
+                                  : "Sucursal no habilitada en Appca Loyalty. Actívala en Sucursales para asignar usuarios."
                               }
                               onClick={() => {
                                 if (!enabled) return;

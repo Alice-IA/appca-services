@@ -3,9 +3,9 @@ import { Suspense } from "react";
 import { AuthCard } from "@/components/auth-card";
 
 export const metadata: Metadata = {
-  title: "Iniciar sesión — Pulso",
+  title: "Iniciar sesión — Appca Loyalty",
   description:
-    "Inicia sesión o crea tu cuenta en Pulso para administrar tus tarjetas digitales de fidelidad.",
+    "Inicia sesión o crea tu cuenta en Appca para administrar tus tarjetas digitales de fidelidad.",
 };
 
 async function LoginContent({

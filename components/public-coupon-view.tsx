@@ -2,7 +2,7 @@
 
 import { Clock, Copy, Ticket } from "lucide-react";
 import { useEffect, useState } from "react";
-import { PulsoWordmark } from "@/components/pulso-wordmark";
+import { AppcaWordmark } from "@/components/appca-wordmark";
 import {
   apiRequest,
   formatMinorCurrencyMxn,
@@ -60,7 +60,7 @@ export function PublicCouponView({ token }: { token: string }) {
     <main className="flex min-h-screen flex-col items-center justify-center bg-[#fbf4f6] px-4 py-10 text-[#17171d]">
       <div className="w-full max-w-[440px]">
         <div className="mb-6 flex justify-center">
-          <PulsoWordmark className="h-[20px] w-auto text-[#17171d]/80" />
+          <AppcaWordmark className="h-[20px] w-auto text-[#17171d]/80" />
         </div>
 
         {loading ? (

@@ -69,7 +69,7 @@ export function DashboardOnboarding({
             Configuración inicial
           </span>
           <h1 className="mt-3 text-[22px] font-semibold tracking-[-0.02em] text-[#17171d]">
-            Registra tu negocio en Pulso
+            Registra tu negocio en Appca
           </h1>
           <p className="mt-1.5 text-[13.5px] leading-relaxed text-[#17171d]/65">
             Crearemos tu espacio de trabajo{userEmail ? ` para ${userEmail}` : ""} y tu

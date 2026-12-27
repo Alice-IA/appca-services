@@ -3,7 +3,7 @@ import { Suspense } from "react";
 import { PublicCouponView } from "@/components/public-coupon-view";
 
 export const metadata: Metadata = {
-  title: "Cupón promocional — Pulso",
+  title: "Cupón promocional — Appca Loyalty",
   description: "Presenta este cupón digital en caja para canjear tu beneficio.",
 };
 

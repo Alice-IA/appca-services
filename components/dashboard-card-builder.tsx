@@ -1089,7 +1089,7 @@ export function DashboardCardBuilder({
                               title={
                                 isEnabled
                                   ? `Incluir ${branch.name}`
-                                  : "Sucursal no habilitada en Pulso Loyalty. Actívala en Sucursales para asignarla."
+                                  : "Sucursal no habilitada en Appca Loyalty. Actívala en Sucursales para asignarla."
                               }
                               onClick={() => {
                                 if (!isEnabled) return;

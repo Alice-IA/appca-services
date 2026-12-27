@@ -56,7 +56,9 @@ export function DashboardCardDetail({
 
   const period = PERIOD_OPTIONS[periodIdx];
   const origin =
-    typeof window !== "undefined" ? window.location.origin : "https://pulso.app";
+    typeof window !== "undefined"
+      ? window.location.origin
+      : "https://dashboard.appca.app";
   const shareSlug = card.enrollmentSlug ?? card.id;
   const shareUrl = `${origin}/enroll/${shareSlug}`;
 
@@ -133,7 +135,7 @@ export function DashboardCardDetail({
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `pulso-movimientos-${shareSlug}-${period.days}d.csv`;
+      a.download = `appca-movimientos-${shareSlug}-${period.days}d.csv`;
       document.body.appendChild(a);
       a.click();
       a.remove();

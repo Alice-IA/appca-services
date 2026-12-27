@@ -1,8 +1,8 @@
 "use client";
 
 import { AlertTriangle, CheckCircle2, CloudOff, ShieldAlert } from "lucide-react";
-import Link from "next/link";
-import { PulsoWordmark } from "@/components/pulso-wordmark";
+import { AppcaWordmark } from "@/components/appca-wordmark";
+import { getLandingUrl } from "@/lib/config/public-urls";
 import type { SystemConfigStatus } from "@/lib/insforge/config-status";
 
 export function ServiceUnavailableView() {
@@ -13,7 +13,7 @@ export function ServiceUnavailableView() {
           <ShieldAlert className="h-6 w-6" />
         </div>
         <div className="mt-4 flex justify-center">
-          <PulsoWordmark className="h-[20px] w-auto text-[#17171d]" />
+          <AppcaWordmark className="h-[20px] w-auto text-[#17171d]" />
         </div>
         <h1 className="mt-4 text-[20px] font-semibold tracking-[-0.02em] text-[#17171d]">
           Servicio temporalmente no disponible
@@ -22,12 +22,12 @@ export function ServiceUnavailableView() {
           Estamos preparando la conexión segura con la plataforma. Por favor
           intenta nuevamente en unos minutos.
         </p>
-        <Link
-          href="/"
+        <a
+          href={getLandingUrl()}
           className="mt-6 inline-flex items-center justify-center rounded-[8px] bg-[#17171d] px-4 py-2 text-[13px] font-medium text-white transition-colors hover:bg-[#d94f26]"
         >
           Volver al inicio
-        </Link>
+        </a>
       </div>
     </div>
   );

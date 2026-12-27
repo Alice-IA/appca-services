@@ -11,13 +11,23 @@ function trimTrailingSlash(url: string | undefined): string {
   return (url ?? "").trim().replace(/\/+$/, "");
 }
 
+export function getLandingUrl(): string {
+  return (
+    trimTrailingSlash(process.env.NEXT_PUBLIC_LANDING_URL) ||
+    "https://appca.app"
+  );
+}
+
 export function getDashboardUrl(): string {
-  return trimTrailingSlash(process.env.NEXT_PUBLIC_DASHBOARD_URL);
+  return (
+    trimTrailingSlash(process.env.NEXT_PUBLIC_DASHBOARD_URL) ||
+    trimTrailingSlash(process.env.NEXT_PUBLIC_APP_URL) ||
+    "https://dashboard.appca.app"
+  );
 }
 
 export function getDashboardLoginHref(): string {
-  const dashboardBase = getDashboardUrl();
-  return dashboardBase ? `${dashboardBase}/login` : "/login";
+  return `${getDashboardUrl()}/login`;
 }
 
 export function getScanAppUrl(): string {

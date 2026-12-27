@@ -1,9 +1,5 @@
-import { PulsoHero } from "@/components/pulso-hero";
+import { redirect } from "next/navigation";
 
 export default function Home() {
-  return (
-    <main className="h-dvh w-full overflow-hidden">
-      <PulsoHero />
-    </main>
-  );
+  redirect("/dashboard");
 }

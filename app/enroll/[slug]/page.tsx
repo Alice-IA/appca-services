@@ -3,7 +3,7 @@ import { Suspense } from "react";
 import { PublicEnrollForm } from "@/components/public-enroll-form";
 
 export const metadata: Metadata = {
-  title: "Tarjeta de lealtad — Pulso",
+  title: "Tarjeta de lealtad — Appca Loyalty",
   description:
     "Regístrate y guarda tu tarjeta digital en Apple Wallet o Google Wallet.",
 };

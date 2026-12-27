@@ -1,23 +1,17 @@
 import { z } from "zod";
 import { PulsoBackendError } from "./errors";
+import {
+  getInsForgePublicEnv,
+  isInsForgePublicConfigured,
+  publicEnvSchema,
+  type InsForgePublicEnv,
+} from "./public-env";
 
-const httpUrlSchema = z
-  .string()
-  .trim()
-  .min(1, "La URL de InsForge es obligatoria.")
-  .url("La URL de InsForge debe ser una URL válida (https://...).")
-  .refine(
-    (value) => value.startsWith("https://") || value.startsWith("http://"),
-    "La URL debe usar protocolo http o https."
-  );
-
-const publicEnvSchema = z.object({
-  NEXT_PUBLIC_INSFORGE_URL: httpUrlSchema,
-  NEXT_PUBLIC_INSFORGE_ANON_KEY: z
-    .string()
-    .trim()
-    .min(1, "NEXT_PUBLIC_INSFORGE_ANON_KEY es obligatoria."),
-});
+export {
+  getInsForgePublicEnv,
+  isInsForgePublicConfigured,
+  type InsForgePublicEnv,
+};
 
 const adminEnvSchema = publicEnvSchema.extend({
   INSFORGE_API_KEY: z
@@ -39,11 +33,6 @@ const appEnvSchema = z.object({
     .regex(/^[A-Z]{3}$/)
     .default("MXN"),
 });
-
-export interface InsForgePublicEnv {
-  baseUrl: string;
-  anonKey: string;
-}
 
 export interface InsForgeAdminEnv extends InsForgePublicEnv {
   apiKey: string;
@@ -69,35 +58,10 @@ function readRuntimeEnv(source?: EnvSource): EnvSource {
   };
 }
 
-export function isInsForgePublicConfigured(source?: EnvSource): boolean {
-  const env = readRuntimeEnv(source);
-  return publicEnvSchema.safeParse(env).success;
-}
-
 export function isInsForgeAdminConfigured(source?: EnvSource): boolean {
   if (typeof window !== "undefined") return false;
   const env = readRuntimeEnv(source);
   return adminEnvSchema.safeParse(env).success;
-}
-
-export function getInsForgePublicEnv(source?: EnvSource): InsForgePublicEnv {
-  const env = readRuntimeEnv(source);
-  const parsed = publicEnvSchema.safeParse(env);
-
-  if (!parsed.success) {
-    const missingFields = parsed.error.issues.map((issue) => issue.path.join("."));
-    throw new PulsoBackendError({
-      code: "CONFIGURATION_ERROR",
-      message:
-        "Faltan variables públicas de configuración de InsForge. Revisa `.env.local` tomando como base `.env.example`.",
-      details: { missingFields },
-    });
-  }
-
-  return {
-    baseUrl: parsed.data.NEXT_PUBLIC_INSFORGE_URL.replace(/\/+$/, ""),
-    anonKey: parsed.data.NEXT_PUBLIC_INSFORGE_ANON_KEY,
-  };
 }
 
 export function getInsForgeAdminEnv(source?: EnvSource): InsForgeAdminEnv {

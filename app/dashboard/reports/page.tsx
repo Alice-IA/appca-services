@@ -5,7 +5,7 @@ import { AppcaWordmark } from "@/components/appca-wordmark";
 import { ReportsView } from "@/components/reports/reports-view";
 
 export const metadata: Metadata = {
-  title: "Informes — Pulso",
+  title: "Informes — Appca Loyalty",
   description:
     "Conoce el rendimiento de tu programa de fidelización, clientes recurrentes y actividad de tu negocio.",
 };
@@ -23,7 +23,7 @@ export default function DashboardReportsPage() {
             <span>Panel</span>
           </Link>
           <div className="flex items-center gap-2.5">
-            <Link href="/" aria-label="Appca — Inicio">
+            <Link href="/dashboard" aria-label="Appca — Panel">
               <AppcaWordmark className="h-[22px] w-auto text-[#17171d]" />
             </Link>
             <span className="hidden items-center rounded-md border border-[#18181f]/10 bg-white/80 px-2 py-0.5 text-[11px] font-medium tracking-[0.02em] text-[#17171d]/65 sm:inline-flex">

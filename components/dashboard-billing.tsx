@@ -368,7 +368,7 @@ export function DashboardBilling({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-mono text-[10.5px] font-medium uppercase tracking-[0.12em] text-[#c84b28]">
-                  {ent.productName ?? "PULSO LOYALTY"} · SUSCRIPCIÓN ACTUAL
+                  {(ent.productName?.replace(/^Pulso\b/i, "Appca") ?? "Appca Loyalty").toUpperCase()} · SUSCRIPCIÓN ACTUAL
                 </span>
                 <span
                   className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
@@ -565,7 +565,7 @@ export function DashboardBilling({
                   })}
                 </strong>
                 . Hasta esa fecha conservas todas tus operaciones y límites actuales.
-                Las sucursales excedentes se deshabilitarán únicamente en Pulso Loyalty
+                Las sucursales excedentes se deshabilitarán únicamente en Appca Loyalty
                 sin eliminar sucursales, clientes, tarjetas ni historial, y podrás
                 reactivarlas cuando amplíes tu plan.
               </p>
@@ -657,8 +657,8 @@ export function DashboardBilling({
           <div>
             <h2 className="text-[16.5px] font-semibold text-[#17171d]">
               {hasOperationalSub
-                ? "Planes disponibles de Pulso Loyalty"
-                : "Pulso Loyalty — Elige tu plan en pesos mexicanos (MXN)"}
+                ? "Planes disponibles de Appca Loyalty"
+                : "Appca Loyalty — Elige tu plan en pesos mexicanos (MXN)"}
             </h2>
             <p className="text-[13px] text-[#17171d]/60">
               {hasOperationalSub
@@ -876,7 +876,7 @@ export function DashboardBilling({
             </div>
           </div>
           <a
-            href="mailto:ventas@pulso.app?subject=Plan%20Enterprise%20(%2B10%20sucursales)"
+            href="mailto:ventas@appca.app?subject=Plan%20Enterprise%20(%2B10%20sucursales)"
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#18181f]/14 bg-white px-3.5 py-2 text-[12.5px] font-medium text-[#17171d] hover:border-[#d94f26] hover:text-[#c84b28]"
           >
             <span>Contacto comercial</span>
@@ -926,7 +926,7 @@ export function DashboardBilling({
                       )}
                     </td>
                     <td className="py-3 pr-3 text-[12px] font-medium text-[#17171d]/80">
-                      {inv.productName ?? "Pulso Loyalty"}
+                      {inv.productName?.replace(/^Pulso\b/i, "Appca") ?? "Appca Loyalty"}
                     </td>
                     <td className="py-3 pr-3 font-mono text-[12px] text-[#17171d]">
                       {inv.invoiceNumber ?? inv.stripeInvoiceId}

@@ -24,6 +24,7 @@ import { DashboardUsers } from "@/components/dashboard-users";
 import { AppcaWordmark } from "@/components/appca-wordmark";
 import { NotificationCenter } from "@/components/notifications/notification-center";
 import { ReportsView } from "@/components/reports/reports-view";
+import { getLandingUrl } from "@/lib/config/public-urls";
 import {
   buildCreateProgramPayloadFromDraft,
   mapProgramRowToCardDraft,
@@ -322,19 +323,19 @@ export function DashboardShell() {
           setSession({
             email: "configuracion-pendiente",
             name: "Sin conexión",
-            initial: "P",
+            initial: "A",
           });
           setAuthChecked(true);
           return;
         }
 
         // Live InsForge authenticated session
-        const email = payload.user?.email ?? "usuario@pulso.app";
+        const email = payload.user?.email ?? "usuario@appca.app";
         const name = email.split("@")[0] || "Usuario";
         setSession({
           email,
           name,
-          initial: (name[0] || "P").toUpperCase(),
+          initial: (name[0] || "A").toUpperCase(),
         });
         setBusinesses(payload.businesses);
         setActiveBusinessId(payload.activeBusinessId);
@@ -765,8 +766,8 @@ export function DashboardShell() {
           </button>
 
           <Link
-            href="/"
-            aria-label="Appca — Inicio"
+            href="/dashboard"
+            aria-label="Appca — Panel"
             className="inline-flex items-center text-[#17171d] transition-opacity hover:opacity-75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#d94f26]/35 rounded-md"
           >
             <AppcaWordmark className="h-[23px] w-auto" />
@@ -799,12 +800,14 @@ export function DashboardShell() {
             </select>
           )}
 
-          <Link
-            href="/faq"
+          <a
+            href={`${getLandingUrl()}/faq`}
+            target="_blank"
+            rel="noopener noreferrer"
             className="hidden text-[13.5px] font-normal text-[#17171d]/65 transition-colors hover:text-[#c84b28] sm:inline-block"
           >
             Soporte
-          </Link>
+          </a>
           <button
             type="button"
             onClick={() => selectSidebarTab("configuracion")}

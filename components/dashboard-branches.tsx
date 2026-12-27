@@ -123,8 +123,8 @@ export function DashboardBranches({
       onAssignmentsChanged?.();
       setSavedNotice(
         nextEnabled
-          ? "Sucursal habilitada para Pulso Loyalty."
-          : "Sucursal deshabilitada en Pulso Loyalty (conservada en la organización)."
+          ? "Sucursal habilitada para Appca Loyalty."
+          : "Sucursal deshabilitada en Appca Loyalty (conservada en la organización)."
       );
     } finally {
       setTogglingLoyalty(false);
@@ -458,7 +458,7 @@ export function DashboardBranches({
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#18181f]/10 bg-[#fcf9fa] px-4 py-3">
                   <div>
                     <p className="text-[13px] font-semibold text-[#17171d]">
-                      Pulso Loyalty en esta sucursal
+                      Appca Loyalty en esta sucursal
                     </p>
                     <p className="text-[11.5px] text-[#17171d]/55">
                       Sucursales habilitadas en Loyalty: {loyaltyBranchIds.size} /{" "}

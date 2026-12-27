@@ -14,9 +14,9 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Appca — Digital Loyalty Card",
+  title: "Appca Loyalty — Panel de Administración",
   description:
-    "Haz que tus clientes regresen. Tarjetas digitales de fidelidad con visitas, puntos y cashback para iOS y Android.",
+    "Administra tus tarjetas digitales de fidelidad, sucursales, clientes y recompensas con Appca Loyalty.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

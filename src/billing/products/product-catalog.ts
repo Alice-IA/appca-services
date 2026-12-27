@@ -22,7 +22,7 @@ export interface CatalogProductRecord {
 export const DEFAULT_LOYALTY_PRODUCT: CatalogProductRecord = {
   id: "00000000-0000-4000-8000-000000000001",
   code: "loyalty",
-  name: "Pulso Loyalty",
+  name: "Appca Loyalty",
   description:
     "Tarjetas de fidelización digital, cupones QR, campañas e informes para Apple Wallet y Google Wallet.",
   status: "active",
@@ -107,7 +107,7 @@ export async function resolveCatalogProduct(params: {
   throw new PulsoBackendError({
     code: "NOT_FOUND",
     status: 404,
-    message: `El producto '${params.productCode}' no está registrado en el catálogo de Pulso.`,
+    message: `El producto '${params.productCode}' no está registrado en el catálogo de Appca.`,
     correlationId,
   });
 }
