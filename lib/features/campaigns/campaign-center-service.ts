@@ -95,7 +95,7 @@ export const upsertAutomationSchema = z.object({
       title: z.string().trim().min(2).max(120),
       message: z.string().trim().min(5).max(800),
     })
-    .default({ title: "Aviso Pulso", message: "Tienes una novedad en tu tarjeta." }),
+    .default({ title: "Aviso Appca", message: "Tienes una novedad en tu tarjeta." }),
   channelConfig: z
     .object({
       email: z.boolean().default(true),

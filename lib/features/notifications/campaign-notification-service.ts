@@ -501,7 +501,7 @@ export async function processNotificationOutboxEvent(params: {
       }
 
       const config = getResendConfig(params.env);
-      const title = String(notif.title ?? biz?.name ?? "Aviso de Pulso");
+      const title = String(notif.title ?? biz?.name ?? "Aviso de Appca");
       const message = String(notif.message ?? "");
 
       const sent = await sendEmailViaResend({
@@ -510,7 +510,7 @@ export async function processNotificationOutboxEvent(params: {
         subject: title,
         text: message,
         html: buildPulsoEmailHtml({
-          businessName: biz?.name ?? "Pulso",
+          businessName: biz?.name ?? "Appca",
           recipientName: cust.full_name ?? "Cliente",
           title,
           message,

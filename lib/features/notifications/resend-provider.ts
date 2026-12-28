@@ -24,7 +24,7 @@ export function getResendConfig(env: EnvMap = process.env): ResendConfig {
   }
 
   const fromEmail =
-    env.RESEND_FROM_EMAIL?.trim() || "Pulso <onboarding@resend.dev>";
+    env.RESEND_FROM_EMAIL?.trim() || "Appca <onboarding@resend.dev>";
 
   return { apiKey, fromEmail };
 }
@@ -57,7 +57,7 @@ export function buildPulsoEmailHtml(params: {
     `<p style="margin:0 0 12px;font-size:14px;color:#17171d;">Hola ${safeRecipient},</p>`,
     `<p style="margin:0 0 20px;font-size:14.5px;line-height:1.6;color:#3f3f46;">${safeMessage}</p>`,
     '<hr style="border:none;border-top:1px solid rgba(24,24,31,0.08);margin:20px 0;" />',
-    '<p style="margin:0;font-size:11.5px;color:#71717a;">Enviado a través de Pulso en nombre del comercio donde registraste tu tarjeta digital.</p>',
+    '<p style="margin:0;font-size:11.5px;color:#71717a;">Enviado a través de Appca en nombre del comercio donde registraste tu tarjeta digital.</p>',
     "</div></body></html>",
   ].join("");
 }
@@ -156,7 +156,7 @@ export function buildCampaignPromotionEmail(params: {
       ? `<p style="margin:0 0 16px;font-size:12px;color:#71717a;">Vigencia: ${safeExpiry}</p>`
       : "",
     '<hr style="border:none;border-top:1px solid rgba(24,24,31,0.08);margin:20px 0;" />',
-    '<p style="margin:0;font-size:11.5px;color:#71717a;">Recibes este mensaje porque otorgaste consentimiento promocional en tu tarjeta digital de Pulso. Puedes retirar tu consentimiento en cualquier momento.</p>',
+    '<p style="margin:0;font-size:11.5px;color:#71717a;">Recibes este mensaje porque otorgaste consentimiento promocional en tu tarjeta digital de Appca. Puedes retirar tu consentimiento en cualquier momento.</p>',
     "</div></body></html>",
   ].join("");
 

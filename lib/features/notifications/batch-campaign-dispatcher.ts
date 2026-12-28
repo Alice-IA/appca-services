@@ -74,7 +74,7 @@ export async function processCampaignDispatchOutboxEvent(params: {
   }
 
   const businessName =
-    (camp.businesses as { name?: string } | null)?.name ?? "Pulso";
+    (camp.businesses as { name?: string } | null)?.name ?? "Appca";
   const channelConfig = (camp.channel_config as {
     email?: boolean;
     googleWallet?: boolean;
@@ -231,7 +231,7 @@ export async function processCampaignDispatchOutboxEvent(params: {
             title,
             message,
             ctaUrl: `${getPulsoAppEnv(env).appUrl}`,
-            ctaLabel: "Abrir Pulso",
+            ctaLabel: "Abrir Appca",
           });
           const res = await sendEmailViaResend({
             config: getResendConfig(env),

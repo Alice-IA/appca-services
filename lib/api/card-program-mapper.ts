@@ -71,7 +71,7 @@ export function buildCreateProgramPayloadFromDraft(params: {
 
   return {
     businessId,
-    name: draft.cardName.trim() || "Programa Pulso",
+    name: draft.cardName.trim() || "Programa Appca",
     description: draft.businessName.trim() || null,
     enrollmentSlug: slugifyProgramName(draft.cardName || draft.businessName),
     branchIds,

@@ -421,7 +421,7 @@ export async function getPublicCouponByToken(params: {
   return {
     status: String(row.status),
     expiresAt: String(row.expires_at),
-    businessName: biz?.name ?? "Negocio Pulso",
+    businessName: biz?.name ?? "Negocio Appca",
     promotionName: String(promo.name ?? "Promoción"),
     benefitSummary: formatBenefitSummary(benefitType, benefitConfig),
     conditions: {

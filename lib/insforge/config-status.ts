@@ -125,7 +125,7 @@ export function evaluateSystemConfigStatus(params?: {
   } else if (params?.reachable === false) {
     state = "INSFORGE_UNREACHABLE";
     userMessage =
-      "No fue posible conectar con el servidor de datos de Pulso. Verifica la conectividad e intenta nuevamente.";
+      "No fue posible conectar con el servidor de datos de Appca. Verifica la conectividad e intenta nuevamente.";
   } else if (params?.authenticated === false) {
     state = "UNAUTHENTICATED";
     userMessage = "Inicia sesión para acceder al panel de tu negocio.";
