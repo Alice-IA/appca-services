@@ -3,9 +3,11 @@ import { PulsoBackendError, normalizeInsForgeError } from "@/lib/insforge/errors
 import { generateOpaqueToken } from "@/lib/security/pin";
 import type { LoyaltyProgramType } from "@/lib/types/domain";
 import {
+  deriveStableApplePassAuthToken,
   getAppleWalletConfig,
   getAppleWalletSigningReadiness,
   signAndPackageApplePass,
+  verifyApplePassTokenHash,
 } from "./apple-wallet";
 import {
   buildGoogleLoyaltyObjectId,
@@ -288,9 +290,100 @@ export async function issueGoogleWalletSaveLink(params: {
   };
 }
 
+const APPLE_PASS_PERSISTENCE_ERROR_MESSAGE =
+  "No pudimos generar tu tarjeta de Apple Wallet. Intenta de nuevo.";
+const APPLE_PASS_LEGACY_CONFLICT_MESSAGE =
+  "Ya existe un pase de Apple Wallet activo emitido con credenciales anteriores para esta cuenta. Conservamos tu pase actual sin cambios; usa tu tarjeta instalada o muestra tu código en caja.";
+
+/**
+ * In-process per-account mutex serializing concurrent Apple Wallet pass issuance
+ * requests for the same `loyaltyAccountId` so simultaneous retries never race on
+ * read-then-insert against `wallet_passes`.
+ */
+const appleIssuanceQueues = new Map<string, Promise<unknown>>();
+
+function runSerializedByAccount<T>(
+  accountKey: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const previous = appleIssuanceQueues.get(accountKey) ?? Promise.resolve();
+  const next = previous.then(fn, fn);
+  const tracked = next
+    .then(
+      () => undefined,
+      () => undefined
+    )
+    .finally(() => {
+      if (appleIssuanceQueues.get(accountKey) === tracked) {
+        appleIssuanceQueues.delete(accountKey);
+      }
+    });
+  appleIssuanceQueues.set(accountKey, tracked);
+  return next;
+}
+
+interface PersistedApplePassRow {
+  id: string;
+  external_identifier: string | null;
+  serial_number: string | null;
+  auth_token_hash: string | null;
+}
+
+function isConfirmedApplePassRow(
+  row: PersistedApplePassRow | null | undefined,
+  expected: {
+    passTypeIdentifier: string;
+    serialNumber: string;
+    authTokenHash: string;
+  }
+): boolean {
+  if (!row || !row.id) return false;
+  return (
+    row.external_identifier === expected.passTypeIdentifier &&
+    row.serial_number === expected.serialNumber &&
+    verifyApplePassTokenHash(row.auth_token_hash, expected.authTokenHash)
+  );
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: unknown; message?: unknown; statusCode?: unknown };
+  if (String(e.code ?? "") === "23505" || e.statusCode === 409) return true;
+  const msg = String(e.message ?? "").toLowerCase();
+  return msg.includes("duplicate key") || msg.includes("unique constraint");
+}
+
+function makeSanitizedPersistenceError(correlationId?: string): PulsoBackendError {
+  return new PulsoBackendError({
+    code: "INTERNAL_ERROR",
+    status: 500,
+    message: APPLE_PASS_PERSISTENCE_ERROR_MESSAGE,
+    correlationId,
+  });
+}
+
+function makeLegacyPassConflictError(correlationId?: string): PulsoBackendError {
+  return new PulsoBackendError({
+    code: "CONFLICT",
+    status: 409,
+    message: APPLE_PASS_LEGACY_CONFLICT_MESSAGE,
+    correlationId,
+  });
+}
+
 /**
  * Signs and packages a real Apple Wallet `.pkpass` bundle for an authorized loyalty account
- * and persists the hashed `authenticationToken` in `wallet_passes` for PassKit Web Service updates.
+ * and confirms persistence of `(external_identifier, serial_number, auth_token_hash)` in
+ * `wallet_passes` BEFORE returning the `.pkpass` binary.
+ *
+ * Guarantees:
+ * - Explicit checks on every `wallet_passes` read and write; never delivers a `.pkpass`
+ *   if persistence fails or cannot be confirmed.
+ * - Serializes concurrent requests per account (plus unique-constraint race recovery)
+ *   to prevent duplicate rows.
+ * - Never silently overwrites an existing `auth_token_hash` that differs from the derived
+ *   token (e.g., a legacy pass or secret rotation); preserves the installed pass and
+ *   returns a controlled `409 CONFLICT`.
  */
 export async function issueAppleWalletPass(params: {
   adminClient: InsForgeClient;
@@ -308,64 +401,147 @@ export async function issueAppleWalletPass(params: {
   // Validate Apple signing configuration upfront before querying or mutating DB state
   getAppleWalletConfig(params.env, params.correlationId);
 
-  const ctx = await loadPassRenderContext({
-    adminClient: params.adminClient,
-    businessId: params.businessId,
-    loyaltyAccountId: params.loyaltyAccountId,
-    qrCardToken: params.qrCardToken,
-  });
+  return runSerializedByAccount(
+    `${params.businessId}:${params.loyaltyAccountId}`,
+    async () => {
+      const ctx = await loadPassRenderContext({
+        adminClient: params.adminClient,
+        businessId: params.businessId,
+        loyaltyAccountId: params.loyaltyAccountId,
+        qrCardToken: params.qrCardToken,
+      });
 
-  const { rawToken: authToken, tokenHash: authTokenHash } = generateOpaqueToken();
+      const { rawToken: authToken, tokenHash: authTokenHash } =
+        deriveStableApplePassAuthToken({
+          businessId: params.businessId,
+          loyaltyAccountId: ctx.loyaltyAccountId,
+          serialNumber: ctx.serialNumber,
+          env: params.env,
+        });
 
-  const packaged = await signAndPackageApplePass({
-    context: ctx,
-    authenticationToken: authToken,
-    env: params.env,
-    correlationId: params.correlationId,
-  });
+      const readExisting = async (): Promise<PersistedApplePassRow | null> => {
+        const resp = await params.adminClient.database
+          .from("wallet_passes")
+          .select("id, external_identifier, serial_number, auth_token_hash")
+          .eq("loyalty_account_id", ctx.loyaltyAccountId)
+          .eq("platform", "APPLE")
+          .maybeSingle();
 
-  const existing = await params.adminClient.database
-    .from("wallet_passes")
-    .select("id")
-    .eq("loyalty_account_id", ctx.loyaltyAccountId)
-    .eq("platform", "APPLE")
-    .maybeSingle();
+        if (resp.error) {
+          throw makeSanitizedPersistenceError(params.correlationId);
+        }
 
-  const nowIso = new Date().toISOString();
-  if (existing.data?.id) {
-    await params.adminClient.database
-      .from("wallet_passes")
-      .update({
-        external_identifier: packaged.passTypeIdentifier,
-        serial_number: ctx.serialNumber,
-        auth_token_hash: authTokenHash,
-        status: ctx.active ? "ACTIVE" : "REVOKED",
-        last_synced_version: ctx.balanceVersion,
-        last_synced_at: nowIso,
-      })
-      .eq("id", existing.data.id);
-  } else {
-    await params.adminClient.database.from("wallet_passes").insert([
-      {
-        business_id: params.businessId,
-        loyalty_account_id: ctx.loyaltyAccountId,
-        platform: "APPLE",
-        external_identifier: packaged.passTypeIdentifier,
-        serial_number: ctx.serialNumber,
-        auth_token_hash: authTokenHash,
-        status: ctx.active ? "ACTIVE" : "REVOKED",
-        last_synced_version: ctx.balanceVersion,
-        last_synced_at: nowIso,
-      },
-    ]);
-  }
+        return (resp.data as PersistedApplePassRow | null) ?? null;
+      };
 
-  return {
-    pkpassBuffer: packaged.pkpassBuffer,
-    filename: packaged.filename,
-    serialNumber: ctx.serialNumber,
-    passTypeIdentifier: packaged.passTypeIdentifier,
-  };
+      const existingRow = await readExisting();
+
+      // Guard: if a pass already exists with a DIFFERENT non-empty auth_token_hash
+      // (legacy random-token pass or rotated secret), preserve it untouched and return 409.
+      if (
+        existingRow?.auth_token_hash &&
+        existingRow.auth_token_hash.trim().length > 0 &&
+        !verifyApplePassTokenHash(existingRow.auth_token_hash, authTokenHash)
+      ) {
+        throw makeLegacyPassConflictError(params.correlationId);
+      }
+
+      const packaged = await signAndPackageApplePass({
+        context: ctx,
+        authenticationToken: authToken,
+        env: params.env,
+        correlationId: params.correlationId,
+      });
+
+      const expectedIdentity = {
+        passTypeIdentifier: packaged.passTypeIdentifier,
+        serialNumber: ctx.serialNumber,
+        authTokenHash,
+      };
+      const nowIso = new Date().toISOString();
+
+      const updateExistingAndConfirm = async (rowId: string): Promise<void> => {
+        const updateResp = await params.adminClient.database
+          .from("wallet_passes")
+          .update({
+            external_identifier: packaged.passTypeIdentifier,
+            serial_number: ctx.serialNumber,
+            auth_token_hash: authTokenHash,
+            status: ctx.active ? "ACTIVE" : "REVOKED",
+            last_synced_version: ctx.balanceVersion,
+            last_synced_at: nowIso,
+          })
+          .eq("id", rowId)
+          .select("id, external_identifier, serial_number, auth_token_hash")
+          .single();
+
+        if (updateResp.error) {
+          throw makeSanitizedPersistenceError(params.correlationId);
+        }
+
+        const confirmed = updateResp.data as PersistedApplePassRow | null;
+        if (!isConfirmedApplePassRow(confirmed, expectedIdentity)) {
+          throw makeSanitizedPersistenceError(params.correlationId);
+        }
+      };
+
+      if (existingRow?.id) {
+        await updateExistingAndConfirm(existingRow.id);
+      } else {
+        const insertResp = await params.adminClient.database
+          .from("wallet_passes")
+          .insert([
+            {
+              business_id: params.businessId,
+              loyalty_account_id: ctx.loyaltyAccountId,
+              platform: "APPLE",
+              external_identifier: packaged.passTypeIdentifier,
+              serial_number: ctx.serialNumber,
+              auth_token_hash: authTokenHash,
+              status: ctx.active ? "ACTIVE" : "REVOKED",
+              last_synced_version: ctx.balanceVersion,
+              last_synced_at: nowIso,
+            },
+          ])
+          .select("id, external_identifier, serial_number, auth_token_hash")
+          .single();
+
+        if (insertResp.error) {
+          // Cross-instance concurrent insert race: re-read and verify/preserve atomically
+          if (isUniqueConstraintError(insertResp.error)) {
+            const racedRow = await readExisting();
+            if (!racedRow) {
+              throw makeSanitizedPersistenceError(params.correlationId);
+            }
+            if (
+              racedRow.auth_token_hash &&
+              racedRow.auth_token_hash.trim().length > 0 &&
+              !verifyApplePassTokenHash(racedRow.auth_token_hash, authTokenHash)
+            ) {
+              throw makeLegacyPassConflictError(params.correlationId);
+            }
+            if (!isConfirmedApplePassRow(racedRow, expectedIdentity)) {
+              await updateExistingAndConfirm(racedRow.id);
+            }
+          } else {
+            throw makeSanitizedPersistenceError(params.correlationId);
+          }
+        } else {
+          const confirmed = insertResp.data as PersistedApplePassRow | null;
+          if (!isConfirmedApplePassRow(confirmed, expectedIdentity)) {
+            throw makeSanitizedPersistenceError(params.correlationId);
+          }
+        }
+      }
+
+      return {
+        pkpassBuffer: packaged.pkpassBuffer,
+        filename: packaged.filename,
+        serialNumber: ctx.serialNumber,
+        passTypeIdentifier: packaged.passTypeIdentifier,
+      };
+    }
+  );
 }
 
 /**

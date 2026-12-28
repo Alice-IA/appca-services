@@ -5,16 +5,28 @@ import {
   Copy,
   ExternalLink,
   QrCode,
+  RefreshCw,
   Smartphone,
   Sparkles,
 } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
-import { AppcaWordmark } from "@/components/appca-wordmark";
 import {
-  APPLE_WALLET_GENERATION_ERROR_MESSAGE,
-  requestAppleWalletPassBlob,
-} from "@/lib/api/apple-wallet-client";
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+} from "react";
+import { AppcaWordmark } from "@/components/appca-wordmark";
 import { apiRequest } from "@/lib/api/dashboard-client";
+import {
+  createWalletIssuanceController,
+  detectBrowserWalletDevice,
+  getAutoWalletPlatformForDevice,
+  type WalletDeviceKind,
+  type WalletIssuanceResult,
+  type WalletPlatform,
+} from "@/lib/wallet/device-wallet";
 
 interface PublicProgramInfo {
   enrollmentSlug: string;
@@ -48,6 +60,9 @@ interface EnrollmentSuccessData {
 const INPUT_CLASS =
   "w-full rounded-[10px] border border-[#18181f]/14 bg-white px-3.5 py-2.5 text-[14px] text-[#17171d] placeholder:text-[#17171d]/35 focus:border-[#d94f26] focus:outline-none focus:ring-2 focus:ring-[#d94f26]/18";
 
+const subscribeNoop = () => () => {};
+const getServerWalletDevice = (): WalletDeviceKind => "other";
+
 export function PublicEnrollForm({ slug }: { slug: string }) {
   const [program, setProgram] = useState<PublicProgramInfo | null>(null);
   const [loading, setLoading] = useState(true);
@@ -64,14 +79,36 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [enrolled, setEnrolled] = useState<EnrollmentSuccessData | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
-  const [issuingPlatform, setIssuingPlatform] = useState<"GOOGLE" | "APPLE" | null>(
+  const device = useSyncExternalStore<WalletDeviceKind>(
+    subscribeNoop,
+    detectBrowserWalletDevice,
+    getServerWalletDevice
+  );
+  const [issuingPlatform, setIssuingPlatform] = useState<WalletPlatform | null>(
     null
   );
+  const [failedPlatform, setFailedPlatform] = useState<WalletPlatform | null>(null);
   const [walletStatus, setWalletStatus] = useState<string | null>(null);
   const [walletStatusTone, setWalletStatusTone] = useState<
     "info" | "success" | "error"
   >("info");
-  const [walletSaveUrl, setWalletSaveUrl] = useState<string | null>(null);
+  const [googleSaveUrl, setGoogleSaveUrl] = useState<string | null>(null);
+  const [applePassAsset, setApplePassAsset] = useState<{
+    objectUrl: string;
+    filename: string;
+  } | null>(null);
+
+  const walletControllerRef = useRef(createWalletIssuanceController());
+  const appleObjectUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (appleObjectUrlRef.current) {
+        URL.revokeObjectURL(appleObjectUrlRef.current);
+        appleObjectUrlRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -137,97 +174,162 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
     window.setTimeout(() => setCopiedToken(false), 1800);
   };
 
-  const handleRequestWallet = async (platform: "GOOGLE" | "APPLE") => {
-    if (!enrolled || issuingPlatform) return;
-    setIssuingPlatform(platform);
-    setWalletSaveUrl(null);
-    setWalletStatusTone("info");
-    setWalletStatus(
-      platform === "APPLE"
-        ? "Generando tu tarjeta de Apple Wallet..."
-        : "Solicitando pase digital..."
-    );
-
+  const openApplePassDirect = useCallback((objectUrl: string, filename: string) => {
     try {
-      if (platform === "APPLE") {
-        const result = await requestAppleWalletPassBlob({
-          businessId: enrolled.loyaltyAccount.business_id,
-          loyaltyAccountId: enrolled.loyaltyAccount.id,
-          qrCardToken: enrolled.qrCardToken,
-        });
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = filename;
+      anchor.rel = "noopener noreferrer";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    } catch {
+      // If programmatic trigger is blocked, the primary button remains clickable
+    }
+  }, []);
 
-        if (!result.ok) {
-          setWalletStatusTone("error");
-          setWalletStatus(result.message);
+  const openGooglePassDirect = useCallback((saveUrl: string) => {
+    try {
+      window.location.assign(saveUrl);
+    } catch {
+      // If programmatic navigation is blocked, the primary anchor remains clickable
+    }
+  }, []);
+
+  const applyIssuanceOutcome = useCallback(
+    (outcome: WalletIssuanceResult, autoOpen: boolean) => {
+      if (outcome.status === "skipped_duplicate") return;
+
+      if (outcome.status === "error") {
+        setFailedPlatform(outcome.platform);
+        setWalletStatusTone("error");
+        setWalletStatus(outcome.message);
+        return;
+      }
+
+      setFailedPlatform(null);
+      setWalletStatusTone("success");
+      setWalletStatus(outcome.message);
+
+      if (outcome.platform === "APPLE") {
+        let nextObjectUrl = appleObjectUrlRef.current;
+        if (!outcome.fromCache || !nextObjectUrl) {
+          if (appleObjectUrlRef.current) {
+            URL.revokeObjectURL(appleObjectUrlRef.current);
+          }
+          nextObjectUrl = URL.createObjectURL(outcome.blob);
+          appleObjectUrlRef.current = nextObjectUrl;
+          setApplePassAsset({
+            objectUrl: nextObjectUrl,
+            filename: outcome.filename,
+          });
+        }
+        if (autoOpen && nextObjectUrl) {
+          openApplePassDirect(nextObjectUrl, outcome.filename);
+        }
+        return;
+      }
+
+      setGoogleSaveUrl(outcome.saveUrl);
+      if (autoOpen) {
+        openGooglePassDirect(outcome.saveUrl);
+      }
+    },
+    [openApplePassDirect, openGooglePassDirect]
+  );
+
+  const handleRequestWallet = useCallback(
+    async (
+      platform: WalletPlatform,
+      options?: { forceRefresh?: boolean }
+    ) => {
+      if (!enrolled) return;
+
+      // Reuse already-prepared Apple pass objectUrl directly on user tap without duplicate API call
+      if (platform === "APPLE" && !options?.forceRefresh && applePassAsset) {
+        openApplePassDirect(applePassAsset.objectUrl, applePassAsset.filename);
+        return;
+      }
+
+      if (walletControllerRef.current.isInFlight()) return;
+
+      setIssuingPlatform(platform);
+      setFailedPlatform(null);
+      setWalletStatusTone("info");
+      setWalletStatus(
+        platform === "APPLE"
+          ? "Preparando tu tarjeta para Apple Wallet..."
+          : "Preparando tu pase para Google Wallet..."
+      );
+
+      try {
+        const outcome = await walletControllerRef.current.issue(
+          platform,
+          {
+            businessId: enrolled.loyaltyAccount.business_id,
+            loyaltyAccountId: enrolled.loyaltyAccount.id,
+            qrCardToken: enrolled.qrCardToken,
+          },
+          options
+        );
+        applyIssuanceOutcome(outcome, true);
+      } finally {
+        setIssuingPlatform(null);
+      }
+    },
+    [
+      applePassAsset,
+      applyIssuanceOutcome,
+      enrolled,
+      openApplePassDirect,
+    ]
+  );
+
+  // Automatic, deduplicated device-aware Wallet preparation right after enrollment is confirmed
+  useEffect(() => {
+    if (!enrolled) return;
+    const autoPlatform = getAutoWalletPlatformForDevice(device);
+    if (!autoPlatform) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      const run = async () => {
+        if (cancelled) return;
+        setIssuingPlatform(autoPlatform);
+        setFailedPlatform(null);
+        setWalletStatusTone("info");
+        setWalletStatus(
+          autoPlatform === "APPLE"
+            ? "Preparando tu tarjeta para Apple Wallet..."
+            : "Preparando tu pase para Google Wallet..."
+        );
+
+        const outcome = await walletControllerRef.current.autoIssueForDevice(
+          device,
+          {
+            businessId: enrolled.loyaltyAccount.business_id,
+            loyaltyAccountId: enrolled.loyaltyAccount.id,
+            qrCardToken: enrolled.qrCardToken,
+          }
+        );
+
+        if (cancelled || !outcome) {
+          setIssuingPlatform(null);
           return;
         }
 
-        const objectUrl = URL.createObjectURL(result.blob);
-        try {
-          const anchor = document.createElement("a");
-          anchor.href = objectUrl;
-          anchor.download = result.filename;
-          anchor.rel = "noopener noreferrer";
-          document.body.appendChild(anchor);
-          anchor.click();
-          anchor.remove();
-        } finally {
-          window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
-        }
+        applyIssuanceOutcome(outcome, true);
+        setIssuingPlatform(null);
+      };
 
-        setWalletStatusTone("success");
-        setWalletStatus(result.message);
-        return;
-      }
+      void run();
+    }, 0);
 
-      const res = await apiRequest<{
-        saveUrl?: string | null;
-        addToGoogleWalletUrl?: string | null;
-        message?: string;
-      }>("/api/wallet/issue", {
-        method: "POST",
-        body: JSON.stringify({
-          businessId: enrolled.loyaltyAccount.business_id,
-          loyaltyAccountId: enrolled.loyaltyAccount.id,
-          qrCardToken: enrolled.qrCardToken,
-          platform: "GOOGLE",
-        }),
-      });
-
-      if (!res.ok) {
-        setWalletStatusTone("error");
-        setWalletStatus(res.error.message);
-        return;
-      }
-
-      const saveUrl = res.data.saveUrl ?? res.data.addToGoogleWalletUrl ?? null;
-      if (saveUrl) {
-        setWalletSaveUrl(saveUrl);
-        setWalletStatusTone("success");
-        const popup = window.open(saveUrl, "_blank", "noopener,noreferrer");
-        setWalletStatus(
-          popup
-            ? "Enlace de Google Wallet abierto. Si no se abrió automáticamente, usa el botón de abajo."
-            : "Tu enlace de Google Wallet está listo. Haz clic abajo para abrirlo y guardar tu tarjeta."
-        );
-      } else {
-        setWalletStatusTone("info");
-        setWalletStatus(
-          res.data.message ??
-            "Tu tarjeta digital quedó registrada. Presenta tu código en caja."
-        );
-      }
-    } catch {
-      setWalletStatusTone("error");
-      setWalletStatus(
-        platform === "APPLE"
-          ? APPLE_WALLET_GENERATION_ERROR_MESSAGE
-          : "No fue posible generar tu pase digital. Intenta de nuevo."
-      );
-    } finally {
-      setIssuingPlatform(null);
-    }
-  };
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [applyIssuanceOutcome, device, enrolled]);
 
   const bgColor = program?.design?.backgroundColor ?? "#C84B28";
   const fgColor = program?.design?.foregroundColor ?? "#FFFFFF";
@@ -297,55 +399,178 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                <button
-                  type="button"
-                  disabled={issuingPlatform !== null}
-                  onClick={() => void handleRequestWallet("GOOGLE")}
-                  className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#17171d] px-4 py-2.5 text-[13px] font-medium text-white transition-colors hover:bg-[#d94f26] disabled:cursor-not-allowed disabled:opacity-55"
-                >
-                  <Smartphone className="h-4 w-4" />
-                  <span>
-                    {issuingPlatform === "GOOGLE"
-                      ? "Generando pase..."
-                      : "Google Wallet"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  disabled={issuingPlatform !== null}
-                  onClick={() => void handleRequestWallet("APPLE")}
-                  className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#18181f]/14 bg-white px-4 py-2.5 text-[13px] font-medium text-[#17171d] transition-colors hover:border-[#d94f26] disabled:cursor-not-allowed disabled:opacity-55"
-                >
-                  <Smartphone className="h-4 w-4" />
-                  <span>
-                    {issuingPlatform === "APPLE"
-                      ? "Generando pase..."
-                      : "Apple Wallet"}
-                  </span>
-                </button>
-              </div>
+              {device === "ios" ? (
+                <div className="space-y-2.5">
+                  {applePassAsset ? (
+                    <a
+                      href={applePassAsset.objectUrl}
+                      download={applePassAsset.filename}
+                      rel="noopener noreferrer"
+                      className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#17171d] px-4 py-3 text-[14px] font-semibold text-white transition-colors hover:bg-[#d94f26]"
+                    >
+                      <Smartphone className="h-4 w-4" />
+                      <span>Añadir a Apple Wallet</span>
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={issuingPlatform !== null}
+                      onClick={() => void handleRequestWallet("APPLE")}
+                      className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#17171d] px-4 py-3 text-[14px] font-semibold text-white transition-colors hover:bg-[#d94f26] disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      <Smartphone className="h-4 w-4" />
+                      <span>
+                        {issuingPlatform === "APPLE"
+                          ? "Preparando Apple Wallet..."
+                          : "Añadir a Apple Wallet"}
+                      </span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={issuingPlatform !== null}
+                    onClick={() => void handleRequestWallet("GOOGLE")}
+                    className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[#18181f]/12 bg-white px-3.5 py-2 text-[12.5px] font-medium text-[#17171d]/70 transition-colors hover:border-[#d94f26] hover:text-[#17171d] disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    <span>
+                      {issuingPlatform === "GOOGLE"
+                        ? "Preparando Google Wallet..."
+                        : "¿Usas Android? Guardar en Google Wallet"}
+                    </span>
+                  </button>
+                </div>
+              ) : device === "android" ? (
+                <div className="space-y-2.5">
+                  {googleSaveUrl ? (
+                    <a
+                      href={googleSaveUrl}
+                      rel="noopener noreferrer"
+                      className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#17171d] px-4 py-3 text-[14px] font-semibold text-white transition-colors hover:bg-[#d94f26]"
+                    >
+                      <Smartphone className="h-4 w-4" />
+                      <span>Guardar en Google Wallet</span>
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={issuingPlatform !== null}
+                      onClick={() => void handleRequestWallet("GOOGLE")}
+                      className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#17171d] px-4 py-3 text-[14px] font-semibold text-white transition-colors hover:bg-[#d94f26] disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      <Smartphone className="h-4 w-4" />
+                      <span>
+                        {issuingPlatform === "GOOGLE"
+                          ? "Preparando Google Wallet..."
+                          : "Guardar en Google Wallet"}
+                      </span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={issuingPlatform !== null}
+                    onClick={() => void handleRequestWallet("APPLE")}
+                    className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-[#18181f]/12 bg-white px-3.5 py-2 text-[12.5px] font-medium text-[#17171d]/70 transition-colors hover:border-[#d94f26] hover:text-[#17171d] disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    <span>
+                      {issuingPlatform === "APPLE"
+                        ? "Preparando Apple Wallet..."
+                        : "¿Usas iPhone? Añadir a Apple Wallet"}
+                    </span>
+                  </button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {applePassAsset ? (
+                    <a
+                      href={applePassAsset.objectUrl}
+                      download={applePassAsset.filename}
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center justify-center gap-2 rounded-xl border border-[#18181f]/14 bg-white px-4 py-2.5 text-[13px] font-medium text-[#17171d] transition-colors hover:border-[#d94f26]"
+                    >
+                      <Smartphone className="h-4 w-4" />
+                      <span>Añadir a Apple Wallet</span>
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={issuingPlatform !== null}
+                      onClick={() => void handleRequestWallet("APPLE")}
+                      className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#18181f]/14 bg-white px-4 py-2.5 text-[13px] font-medium text-[#17171d] transition-colors hover:border-[#d94f26] disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      <Smartphone className="h-4 w-4" />
+                      <span>
+                        {issuingPlatform === "APPLE"
+                          ? "Preparando pase..."
+                          : "Añadir a Apple Wallet"}
+                      </span>
+                    </button>
+                  )}
+
+                  {googleSaveUrl ? (
+                    <a
+                      href={googleSaveUrl}
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#17171d] px-4 py-2.5 text-[13px] font-medium text-white transition-colors hover:bg-[#d94f26]"
+                    >
+                      <Smartphone className="h-4 w-4" />
+                      <span>Guardar en Google Wallet</span>
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={issuingPlatform !== null}
+                      onClick={() => void handleRequestWallet("GOOGLE")}
+                      className="inline-flex cursor-pointer items-center justify-center gap-2 rounded-xl bg-[#17171d] px-4 py-2.5 text-[13px] font-medium text-white transition-colors hover:bg-[#d94f26] disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      <Smartphone className="h-4 w-4" />
+                      <span>
+                        {issuingPlatform === "GOOGLE"
+                          ? "Preparando pase..."
+                          : "Guardar en Google Wallet"}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
 
               {walletStatus && (
                 <div
                   role={walletStatusTone === "error" ? "alert" : "status"}
                   className={
                     walletStatusTone === "error"
-                      ? "rounded-xl border border-[#dc2626]/20 bg-[#fef2f2] px-3.5 py-2.5 text-[12.5px] text-[#b91c1c]"
+                      ? "space-y-2.5 rounded-xl border border-[#dc2626]/20 bg-[#fef2f2] px-3.5 py-2.5 text-[12.5px] text-[#b91c1c]"
                       : walletStatusTone === "success"
                         ? "space-y-2.5 rounded-xl border border-[#15803d]/20 bg-[#f0fdf4] px-3.5 py-3 text-[12.5px] text-[#166534]"
                         : "rounded-xl bg-[#fbf4f6] px-3.5 py-2.5 text-[12.5px] text-[#17171d]/75"
                   }
                 >
                   <p>{walletStatus}</p>
-                  {walletSaveUrl && (
+                  {walletStatusTone === "error" && failedPlatform && (
+                    <button
+                      type="button"
+                      disabled={issuingPlatform !== null}
+                      onClick={() =>
+                        void handleRequestWallet(failedPlatform, {
+                          forceRefresh: true,
+                        })
+                      }
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#17171d] px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-[#d94f26] disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>Reintentar</span>
+                    </button>
+                  )}
+                  {walletStatusTone === "success" && googleSaveUrl && (
                     <a
-                      href={walletSaveUrl}
-                      target="_blank"
+                      href={googleSaveUrl}
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1.5 rounded-lg bg-[#17171d] px-3 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-[#d94f26]"
                     >
-                      <span>Abrir en Google Wallet</span>
+                      <span>Continuar en Google Wallet</span>
                       <ExternalLink className="h-3.5 w-3.5" />
                     </a>
                   )}

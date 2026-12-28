@@ -14,6 +14,7 @@ import {
 import {
   buildApplePassJson,
   buildPassKitManifest,
+  deriveStableApplePassAuthToken,
   extractApplePassAuthToken,
   getAppleWalletConfig,
   isValidPngBuffer,
@@ -344,16 +345,42 @@ describe("Apple Wallet `.pkpass` generation, signing & PassKit compatibility", (
     }
   });
 
-  it("7-9. `/api/wallet/issue` returns `.pkpass` for Apple, rejects invalid token, and keeps Google Wallet JSON intact", async () => {
+  it("7-9. `/api/wallet/issue` returns `.pkpass` only after confirmed persistence, rejects invalid token, handles retries/concurrency, protects legacy hashes, and keeps Google Wallet JSON intact", async () => {
     const savedEnv = { ...process.env };
     Object.assign(process.env, fixture.env);
+    process.env.PULSO_OPERATOR_SESSION_SECRET = "synthetic-stable-secret-for-apple-tests";
 
     const validQrToken = "valid_opaque_256bit_qr_token_for_endpoint_test";
     const validTokenHash = sha256Hex(validQrToken);
     const businessId = "11111111-1111-4111-8111-111111111111";
     const accountId = "33333333-3333-4333-8333-333333333333";
 
-    const setupMockDb = (tokenMatches: boolean) => {
+    interface StoredPassRow {
+      id: string;
+      business_id: string;
+      loyalty_account_id: string;
+      platform: string;
+      external_identifier: string | null;
+      serial_number: string | null;
+      auth_token_hash: string | null;
+      status: string;
+      last_synced_version: number;
+      last_synced_at: string;
+    }
+
+    const setupMockDb = (opts: {
+      tokenMatches: boolean;
+      initialAppleRow?: StoredPassRow | null;
+      readError?: { message: string } | null;
+      insertError?: { code?: string; message: string } | null;
+      updateError?: { message: string } | null;
+      corruptWriteConfirmation?: boolean;
+    }) => {
+      const storedRows: StoredPassRow[] = opts.initialAppleRow
+        ? [{ ...opts.initialAppleRow }]
+        : [];
+      const counts = { inserts: 0, updates: 0 };
+
       mockAdminClient.database.from.mockImplementation((table: string) => {
         if (table === "loyalty_card_tokens") {
           return {
@@ -362,7 +389,7 @@ describe("Apple Wallet `.pkpass` generation, signing & PassKit compatibility", (
                 eq: () => ({
                   eq: () => ({
                     maybeSingle: async () =>
-                      tokenMatches && val === validTokenHash
+                      opts.tokenMatches && val === validTokenHash
                         ? {
                             data: {
                               id: "tok-1",
@@ -427,69 +454,237 @@ describe("Apple Wallet `.pkpass` generation, signing & PassKit compatibility", (
             select: () => ({
               eq: () => ({
                 eq: () => ({
-                  maybeSingle: async () => ({ data: null, error: null }),
+                  maybeSingle: async () => {
+                    if (opts.readError) {
+                      return { data: null, error: opts.readError };
+                    }
+                    const found = storedRows.find((r) => r.platform === "APPLE") ?? null;
+                    return { data: found ? { ...found } : null, error: null };
+                  },
                 }),
               }),
             }),
-            insert: async () => ({ data: [{ id: "wp-1" }], error: null }),
-            update: () => ({ eq: async () => ({ data: null, error: null }) }),
+            insert: (rows: Array<Omit<StoredPassRow, "id">>) => ({
+              select: () => ({
+                single: async () => {
+                  counts.inserts += 1;
+                  if (opts.insertError) {
+                    return { data: null, error: opts.insertError };
+                  }
+                  const created: StoredPassRow = {
+                    id: `wp-${storedRows.length + 1}`,
+                    ...rows[0],
+                  };
+                  storedRows.push(created);
+                  if (opts.corruptWriteConfirmation) {
+                    return {
+                      data: { ...created, auth_token_hash: "00".repeat(32) },
+                      error: null,
+                    };
+                  }
+                  return { data: { ...created }, error: null };
+                },
+              }),
+            }),
+            update: (patch: Partial<StoredPassRow>) => ({
+              eq: (_col: string, id: string) => ({
+                select: () => ({
+                  single: async () => {
+                    counts.updates += 1;
+                    if (opts.updateError) {
+                      return { data: null, error: opts.updateError };
+                    }
+                    const idx = storedRows.findIndex((r) => r.id === id);
+                    if (idx < 0) {
+                      return { data: null, error: { message: "row not found" } };
+                    }
+                    storedRows[idx] = { ...storedRows[idx], ...patch };
+                    return { data: { ...storedRows[idx] }, error: null };
+                  },
+                }),
+              }),
+            }),
           };
         }
 
         throw new Error(`Unexpected mock table: ${table}`);
       });
+
+      return { storedRows, counts };
     };
 
-    try {
-      // 7. Apple Wallet 200 binary response
-      setupMockDb(true);
-      const appleReq = new Request("https://dashboard.appca.app/api/wallet/issue", {
+    const makeAppleReq = (ip: string, qrToken = validQrToken) =>
+      new Request("https://dashboard.appca.app/api/wallet/issue", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-forwarded-for": "10.0.0.11",
+          "x-forwarded-for": ip,
         },
         body: JSON.stringify({
           loyaltyAccountId: accountId,
-          qrCardToken: validQrToken,
+          qrCardToken: qrToken,
           platform: "APPLE",
         }),
       });
-      const appleResp = await issueWalletPost(appleReq);
-      expect(appleResp.status).toBe(200);
-      expect(appleResp.headers.get("content-type")).toBe(
-        "application/vnd.apple.pkpass"
-      );
-      expect(appleResp.headers.get("content-disposition")).toMatch(
+
+    try {
+      // A. Read error on wallet_passes -> sanitized 500 JSON with correlationId, NO .pkpass
+      setupMockDb({
+        tokenMatches: true,
+        readError: { message: "pg_internal_secret_table_error" },
+      });
+      const readErrResp = await issueWalletPost(makeAppleReq("10.0.1.1"));
+      expect(readErrResp.status).toBe(500);
+      expect(readErrResp.headers.get("content-type")).toContain("application/json");
+      const readErrJson = (await readErrResp.json()) as {
+        ok: boolean;
+        correlationId?: string;
+        error?: { message?: string };
+      };
+      expect(readErrJson.ok).toBe(false);
+      expect(readErrJson.correlationId).toBeTruthy();
+      expect(readErrJson.error?.message).toBe(APPLE_WALLET_GENERATION_ERROR_MESSAGE);
+      expect(JSON.stringify(readErrJson)).not.toContain("pg_internal_secret");
+
+      // B. Write (insert) error on wallet_passes -> sanitized 500 JSON, NO .pkpass
+      setupMockDb({
+        tokenMatches: true,
+        insertError: { message: "disk full on internal replica" },
+      });
+      const writeErrResp = await issueWalletPost(makeAppleReq("10.0.1.2"));
+      expect(writeErrResp.status).toBe(500);
+      expect(writeErrResp.headers.get("content-type")).toContain("application/json");
+      const writeErrJson = (await writeErrResp.json()) as {
+        ok: boolean;
+        correlationId?: string;
+        error?: { message?: string };
+      };
+      expect(writeErrJson.ok).toBe(false);
+      expect(writeErrJson.correlationId).toBeTruthy();
+      expect(JSON.stringify(writeErrJson)).not.toContain("disk full");
+
+      // B2. Write (update) error on existing matching wallet_passes row -> sanitized 500 JSON, NO .pkpass
+      const accountSerial = `PULSO-${accountId.slice(0, 12).toUpperCase()}`;
+      const expectedDerivedHash = deriveStableApplePassAuthToken({
+        businessId,
+        loyaltyAccountId: accountId,
+        serialNumber: accountSerial,
+        env: process.env,
+      }).tokenHash;
+      setupMockDb({
+        tokenMatches: true,
+        initialAppleRow: {
+          id: "wp-existing",
+          business_id: businessId,
+          loyalty_account_id: accountId,
+          platform: "APPLE",
+          external_identifier: "pass.appca.loyalty",
+          serial_number: accountSerial,
+          auth_token_hash: expectedDerivedHash,
+          status: "ACTIVE",
+          last_synced_version: 1,
+          last_synced_at: new Date().toISOString(),
+        },
+        updateError: { message: "write timeout on internal db" },
+      });
+      const updateErrResp = await issueWalletPost(makeAppleReq("10.0.1.9"));
+      expect(updateErrResp.status).toBe(500);
+      expect(updateErrResp.headers.get("content-type")).toContain("application/json");
+      const updateErrJson = (await updateErrResp.json()) as {
+        ok: boolean;
+        correlationId?: string;
+      };
+      expect(updateErrJson.ok).toBe(false);
+      expect(updateErrJson.correlationId).toBeTruthy();
+      expect(JSON.stringify(updateErrJson)).not.toContain("write timeout");
+
+      // C. Unconfirmed write (mismatched hash returned) -> 500 JSON, NO .pkpass
+      setupMockDb({
+        tokenMatches: true,
+        corruptWriteConfirmation: true,
+      });
+      const corruptResp = await issueWalletPost(makeAppleReq("10.0.1.3"));
+      expect(corruptResp.status).toBe(500);
+      expect(corruptResp.headers.get("content-type")).toContain("application/json");
+
+      // D. Confirmed persistence + retry + concurrent requests -> single DB row, same authToken
+      const state = setupMockDb({ tokenMatches: true });
+      const [resp1, resp2] = await Promise.all([
+        issueWalletPost(makeAppleReq("10.0.1.4")),
+        issueWalletPost(makeAppleReq("10.0.1.5")),
+      ]);
+
+      expect(resp1.status).toBe(200);
+      expect(resp2.status).toBe(200);
+      expect(resp1.headers.get("content-type")).toBe("application/vnd.apple.pkpass");
+      expect(resp1.headers.get("content-disposition")).toMatch(
         /^attachment; filename="appca-loyalty-[a-z0-9_-]+\.pkpass"$/
       );
-      expect(appleResp.headers.get("cache-control")).toBe("no-store");
+      expect(resp1.headers.get("cache-control")).toBe("no-store");
 
-      const pkpassBuf = Buffer.from(await appleResp.arrayBuffer());
-      const entries = readPkpassZip(pkpassBuf);
-      expect(entries["pass.json"]).toBeDefined();
-      expect(entries["manifest.json"]).toBeDefined();
-      expect(entries["signature"]).toBeDefined();
+      // Only 1 row created despite concurrent issuance (serialized + update on 2nd)
+      expect(state.storedRows).toHaveLength(1);
+      expect(state.counts.inserts).toBe(1);
+      expect(state.counts.updates).toBe(1);
 
-      // 8. Invalid QR token is rejected with 401
-      setupMockDb(false);
-      const invalidReq = new Request("https://dashboard.appca.app/api/wallet/issue", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-forwarded-for": "10.0.0.12",
-        },
-        body: JSON.stringify({
-          loyaltyAccountId: accountId,
-          qrCardToken: "invalid_token_that_does_not_exist_12345",
+      const entries1 = readPkpassZip(Buffer.from(await resp1.arrayBuffer()));
+      const entries2 = readPkpassZip(Buffer.from(await resp2.arrayBuffer()));
+      const passJson1 = JSON.parse(entries1["pass.json"].toString("utf8")) as {
+        authenticationToken: string;
+        passTypeIdentifier: string;
+        serialNumber: string;
+      };
+      const passJson2 = JSON.parse(entries2["pass.json"].toString("utf8")) as {
+        authenticationToken: string;
+      };
+      expect(passJson1.authenticationToken).toBe(passJson2.authenticationToken);
+      expect(state.storedRows[0].auth_token_hash).toBe(
+        sha256Hex(passJson1.authenticationToken)
+      );
+      expect(state.storedRows[0].external_identifier).toBe(passJson1.passTypeIdentifier);
+      expect(state.storedRows[0].serial_number).toBe(passJson1.serialNumber);
+
+      // E. Legacy/rotated different auth_token_hash -> 409 CONFLICT, existing hash stays intact!
+      const legacyHash = sha256Hex("legacy-random-token-already-installed-on-iphone");
+      const legacyState = setupMockDb({
+        tokenMatches: true,
+        initialAppleRow: {
+          id: "wp-legacy",
+          business_id: businessId,
+          loyalty_account_id: accountId,
           platform: "APPLE",
-        }),
+          external_identifier: "pass.appca.loyalty",
+          serial_number: "PULSO-333333333333",
+          auth_token_hash: legacyHash,
+          status: "ACTIVE",
+          last_synced_version: 1,
+          last_synced_at: new Date().toISOString(),
+        },
       });
-      const invalidResp = await issueWalletPost(invalidReq);
+      const legacyResp = await issueWalletPost(makeAppleReq("10.0.1.6"));
+      expect(legacyResp.status).toBe(409);
+      expect(legacyResp.headers.get("content-type")).toContain("application/json");
+      const legacyJson = (await legacyResp.json()) as {
+        ok: boolean;
+        correlationId?: string;
+        error?: { code?: string; message?: string };
+      };
+      expect(legacyJson.ok).toBe(false);
+      expect(legacyJson.error?.code).toBe("CONFLICT");
+      expect(legacyJson.correlationId).toBeTruthy();
+      expect(legacyState.counts.updates).toBe(0);
+      expect(legacyState.counts.inserts).toBe(0);
+      expect(legacyState.storedRows[0].auth_token_hash).toBe(legacyHash);
+
+      // F. Invalid QR token is rejected with 401
+      setupMockDb({ tokenMatches: false });
+      const invalidResp = await issueWalletPost(
+        makeAppleReq("10.0.1.7", "invalid_token_that_does_not_exist_12345")
+      );
       expect(invalidResp.status).toBe(401);
 
-      // 9. Google Wallet keeps its existing JSON behavior (503 when Google env unset, or 200 JSON when set)
-      setupMockDb(true);
+      // G. Google Wallet keeps its existing JSON behavior
+      setupMockDb({ tokenMatches: true });
       delete process.env.GOOGLE_WALLET_ISSUER_ID;
       delete process.env.GOOGLE_WALLET_SERVICE_ACCOUNT_EMAIL;
       delete process.env.GOOGLE_WALLET_PRIVATE_KEY;
@@ -498,7 +693,7 @@ describe("Apple Wallet `.pkpass` generation, signing & PassKit compatibility", (
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "x-forwarded-for": "10.0.0.13",
+          "x-forwarded-for": "10.0.1.8",
         },
         body: JSON.stringify({
           loyaltyAccountId: accountId,

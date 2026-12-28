@@ -1,16 +1,20 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import {
-  DashboardCardPreview,
-  PassQrSvg,
-} from "@/components/dashboard-card-preview";
+import { DashboardCardPreview } from "@/components/dashboard-card-preview";
+import { EnrollmentQrCode } from "@/components/enrollment-qr-code";
 import {
   apiRequest,
   formatMinorCurrencyMxn,
 } from "@/lib/api/dashboard-client";
 import type { CardDraft } from "@/lib/card-builder-types";
 import type { ProgramStatsSummary } from "@/lib/features/loyalty/program-service";
+import {
+  generateEnrollmentQrPngDataUrl,
+  pngDataUrlToBytes,
+  resolveEnrollmentShareUrl,
+  sanitizeQrDownloadFilename,
+} from "@/lib/qr/enrollment-qr";
 
 const PERIOD_OPTIONS = [
   { days: 7, label: "Últimos 7 días" },
@@ -53,14 +57,19 @@ export function DashboardCardDetail({
   const [loadingStats, setLoadingStats] = useState(false);
   const [statsError, setStatsError] = useState<string | null>(null);
   const [exportingCsv, setExportingCsv] = useState(false);
+  const [downloadingQr, setDownloadingQr] = useState(false);
 
   const period = PERIOD_OPTIONS[periodIdx];
-  const origin =
-    typeof window !== "undefined"
-      ? window.location.origin
-      : "https://dashboard.appca.app";
-  const shareSlug = card.enrollmentSlug ?? card.id;
-  const shareUrl = `${origin}/enroll/${shareSlug}`;
+  const shareState = resolveEnrollmentShareUrl({
+    enrollmentSlug: card.enrollmentSlug,
+    configuredDashboardUrl: process.env.NEXT_PUBLIC_DASHBOARD_URL,
+    configuredAppUrl: process.env.NEXT_PUBLIC_APP_URL,
+    windowOrigin: typeof window !== "undefined" ? window.location.origin : null,
+    nodeEnv: process.env.NODE_ENV,
+  });
+  const shareUrl = shareState.url;
+  const shareSlug = shareState.slug ?? card.id;
+  const qrActionsEnabled = card.active && shareState.canRenderQr && Boolean(shareUrl);
 
   useEffect(() => {
     if (!backendConfigured || !businessId) return;
@@ -109,12 +118,39 @@ export function DashboardCardDetail({
   };
 
   const handleCopy = () => {
-    if (!card.active) return;
+    if (!qrActionsEnabled || !shareUrl) return;
     if (typeof navigator !== "undefined" && navigator.clipboard) {
       navigator.clipboard.writeText(shareUrl).catch(() => {});
     }
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handleDownloadQr = async () => {
+    if (!qrActionsEnabled || !shareUrl || !shareState.slug || downloadingQr) return;
+    setDownloadingQr(true);
+    try {
+      const dataUrl = await generateEnrollmentQrPngDataUrl(shareUrl);
+      const bytes = pngDataUrlToBytes(dataUrl);
+      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: "image/png" });
+      const objectUrl = URL.createObjectURL(blob);
+      try {
+        const anchor = document.createElement("a");
+        anchor.href = objectUrl;
+        anchor.download = sanitizeQrDownloadFilename(shareState.slug);
+        anchor.rel = "noopener noreferrer";
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+      }
+      triggerToast("QR descargado en formato PNG.");
+    } catch {
+      triggerToast("No fue posible generar el archivo PNG del QR.");
+    } finally {
+      setDownloadingQr(false);
+    }
   };
 
   const handleExportMovements = async () => {
@@ -246,26 +282,56 @@ export function DashboardCardDetail({
           <div className="grid grid-cols-1 divide-y divide-[#18181f]/8 xl:grid-cols-2 xl:divide-x xl:divide-y-0">
             {/* QR Share Panel */}
             <div className="flex flex-col items-center justify-center bg-[#f4f1f3]/75 px-6 py-8">
-              <div className="relative flex items-center justify-center rounded-2xl bg-white p-4 shadow-[0_6px_22px_rgba(24,24,31,0.06)]">
-                <div className={card.active ? "" : "opacity-20 blur-[0.5px]"}>
-                  <PassQrSvg size={132} />
-                </div>
-                {!card.active && (
-                  <span className="absolute rounded-lg bg-white/92 px-3 py-1.5 text-[14px] font-semibold text-[#17171d] shadow-xs">
-                    Tarjeta inactiva
-                  </span>
+              <div className="relative flex min-h-[184px] min-w-[184px] items-center justify-center rounded-2xl bg-white p-4 shadow-[0_6px_22px_rgba(24,24,31,0.06)]">
+                {shareState.canRenderQr && shareUrl ? (
+                  <>
+                    <div className={card.active ? "" : "opacity-20 blur-[0.5px]"}>
+                      <EnrollmentQrCode
+                        url={shareUrl}
+                        size={152}
+                        label={`Código QR de inscripción para ${card.cardName || "tarjeta de lealtad"}`}
+                      />
+                    </div>
+                    {!card.active && (
+                      <span className="absolute rounded-lg bg-white/92 px-3 py-1.5 text-[14px] font-semibold text-[#17171d] shadow-xs">
+                        Tarjeta inactiva
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <div className="flex max-w-[170px] flex-col items-center text-center">
+                    <span className="rounded-lg bg-[#fbf4f6] px-2.5 py-1 font-mono text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[#c84b28]">
+                      QR no disponible
+                    </span>
+                    <p className="mt-2 text-[12px] leading-snug text-[#17171d]/60">
+                      {shareState.warning ??
+                        "El enlace de inscripción aún no está disponible para compartir"}
+                    </p>
+                  </div>
                 )}
               </div>
 
-              <div className="mt-5 flex w-full max-w-[290px] items-center gap-2">
+              {shareState.isLocalhost && shareState.warning && (
+                <p
+                  role="status"
+                  className="mt-3 max-w-[320px] rounded-lg border border-amber-500/30 bg-amber-50 px-3 py-2 text-center text-[11.5px] leading-snug text-amber-900"
+                >
+                  {shareState.warning}
+                </p>
+              )}
+
+              <div className="mt-5 flex w-full max-w-[320px] items-center gap-2">
                 <button
                   type="button"
-                  disabled={!card.active}
+                  disabled={!qrActionsEnabled}
                   onClick={handleCopy}
+                  title={shareUrl ?? "Enlace de inscripción no disponible"}
                   className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-lg border border-[#18181f]/12 bg-white px-3 py-2 text-[12px] text-[#17171d]/70 transition-colors hover:border-[#d94f26]/45 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <span className="truncate font-mono text-[11px]">
-                    {copied ? "¡Enlace copiado!" : shareUrl}
+                    {copied
+                      ? "¡Enlace copiado!"
+                      : shareUrl ?? "Sin enlace público disponible"}
                   </span>
                   <svg
                     width="13"
@@ -285,18 +351,42 @@ export function DashboardCardDetail({
                 </button>
 
                 <a
-                  href={card.active ? `/enroll/${encodeURIComponent(shareSlug)}` : undefined}
+                  href={qrActionsEnabled && shareUrl ? shareUrl : undefined}
                   target="_blank"
                   rel="noopener noreferrer"
-                  aria-disabled={!card.active}
+                  aria-disabled={!qrActionsEnabled}
                   className={`inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#18181f]/12 bg-white px-3 py-2 text-[12px] font-medium text-[#17171d]/75 transition-colors hover:border-[#d94f26]/45 hover:text-[#c84b28] ${
-                    !card.active ? "pointer-events-none opacity-45" : ""
+                    !qrActionsEnabled ? "pointer-events-none opacity-45" : ""
                   }`}
                 >
                   <span>Abrir</span>
                   <span aria-hidden="true">↗</span>
                 </a>
               </div>
+
+              <button
+                type="button"
+                disabled={!qrActionsEnabled || downloadingQr}
+                onClick={() => void handleDownloadQr()}
+                className="mt-2.5 inline-flex w-full max-w-[320px] cursor-pointer items-center justify-center gap-2 rounded-lg border border-[#18181f]/12 bg-white px-3.5 py-2 text-[12.5px] font-medium text-[#17171d] transition-colors hover:border-[#d94f26]/45 hover:text-[#c84b28] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+                <span>{downloadingQr ? "Generando PNG..." : "Descargar QR"}</span>
+              </button>
             </div>
 
             {/* Real Metrics Panel */}

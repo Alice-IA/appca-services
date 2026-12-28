@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -138,6 +138,44 @@ export function getAppleWalletConfig(
     wwdrCertPem,
     webServiceUrl,
   };
+}
+
+/**
+ * Derives a deterministic, cryptographically strong 256-bit PassKit `authenticationToken`
+ * bound to `(businessId, loyaltyAccountId, serialNumber)` and server-side secret material.
+ *
+ * This guarantees that automatic re-issuance, retries, or re-enrollment for the same
+ * loyalty account produce the exact same `authenticationToken` / `auth_token_hash`,
+ * preventing invalidation of an Apple Wallet pass already installed on a customer's device.
+ */
+export function deriveStableApplePassAuthToken(params: {
+  businessId: string;
+  loyaltyAccountId: string;
+  serialNumber: string;
+  env?: EnvMap;
+}): { rawToken: string; tokenHash: string } {
+  const env = params.env ?? process.env;
+  const primarySecret = env.PULSO_OPERATOR_SESSION_SECRET?.trim();
+  const keyMaterial = primarySecret
+    ? createHash("sha256")
+        .update(`appca-apple-auth-key:v1:${primarySecret}`, "utf8")
+        .digest()
+    : createHash("sha256")
+        .update(
+          `appca-apple-auth-fallback:v1:${env.APPLE_WALLET_TEAM_ID?.trim() ?? ""}:${env.APPLE_WALLET_PASS_TYPE_ID?.trim() ?? ""}:${env.APPLE_WALLET_SIGNER_CERT_PASSWORD ?? ""}`,
+          "utf8"
+        )
+        .digest();
+
+  const rawToken = createHmac("sha256", keyMaterial)
+    .update(
+      `appca:apple-pass-auth:v1:${params.businessId}:${params.loyaltyAccountId}:${params.serialNumber}`,
+      "utf8"
+    )
+    .digest("base64url");
+
+  const tokenHash = createHash("sha256").update(rawToken, "utf8").digest("hex");
+  return { rawToken, tokenHash };
 }
 
 /**
