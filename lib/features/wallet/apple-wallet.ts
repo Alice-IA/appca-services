@@ -1,8 +1,22 @@
-import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
 import { PulsoBackendError } from "@/lib/insforge/errors";
+import { generateOpaqueToken } from "@/lib/security/pin";
+import { createPkpassZip } from "./pkpass-zip";
 import type { WalletPassRenderContext } from "./types";
 
+const execFileAsync = promisify(execFile);
+
 type EnvMap = Record<string, string | undefined>;
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MAX_REMOTE_ASSET_BYTES = 512 * 1024;
+const REMOTE_ASSET_TIMEOUT_MS = 3_000;
+const OPENSSL_TIMEOUT_MS = 15_000;
 
 const REQUIRED_APPLE_SIGNING_ENV = [
   "APPLE_WALLET_TEAM_ID",
@@ -17,6 +31,15 @@ export interface AppleSigningReadiness {
   missing: string[];
 }
 
+export interface AppleWalletSigningConfig {
+  teamId: string;
+  passTypeId: string;
+  signerCertP12Buffer: Buffer;
+  signerCertPassword: string;
+  wwdrCertPem: string;
+  webServiceUrl: string;
+}
+
 export function getAppleWalletSigningReadiness(
   env: EnvMap = process.env
 ): AppleSigningReadiness {
@@ -29,6 +52,110 @@ export function getAppleWalletSigningReadiness(
 
 export function isAppleWalletSigningConfigured(env: EnvMap = process.env): boolean {
   return getAppleWalletSigningReadiness(env).ready;
+}
+
+export function normalizeAppleWebServiceUrl(
+  rawUrl?: string | null,
+  fallbackAppUrl?: string | null
+): string {
+  const candidate =
+    rawUrl?.trim() ||
+    `${(fallbackAppUrl?.trim() || "https://dashboard.appca.app").replace(/\/+$/, "")}/api/wallet/apple/v1`;
+
+  try {
+    const parsed = new URL(candidate);
+    const cleanPath = parsed.pathname.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return "https://dashboard.appca.app/api/wallet/apple/v1";
+  }
+}
+
+export function decodeBase64Flexible(raw: string): Buffer {
+  const compact = raw.replace(/\s+/g, "");
+  return Buffer.from(compact, "base64");
+}
+
+export function decodeWwdrCertToPem(rawBase64OrPem: string): string {
+  const trimmed = rawBase64OrPem.trim();
+  if (trimmed.includes("-----BEGIN CERTIFICATE-----")) {
+    return `${trimmed}\n`;
+  }
+
+  const decoded = decodeBase64Flexible(trimmed);
+  const asUtf8 = decoded.toString("utf8").trim();
+  if (asUtf8.includes("-----BEGIN CERTIFICATE-----")) {
+    return `${asUtf8}\n`;
+  }
+
+  // Support DER-encoded Apple WWDR (.cer) encoded directly as Base64
+  const b64 = decoded.toString("base64");
+  const lines = b64.match(/.{1,64}/g)?.join("\n") ?? b64;
+  return `-----BEGIN CERTIFICATE-----\n${lines}\n-----END CERTIFICATE-----\n`;
+}
+
+export function getAppleWalletConfig(
+  env: EnvMap = process.env,
+  correlationId?: string
+): AppleWalletSigningConfig {
+  const readiness = getAppleWalletSigningReadiness(env);
+  if (!readiness.ready) {
+    throw new PulsoBackendError({
+      code: "CONFIGURATION_ERROR",
+      status: 503,
+      message: "Apple Wallet todavía no está configurado para este entorno.",
+      correlationId,
+    });
+  }
+
+  const teamId = env.APPLE_WALLET_TEAM_ID!.trim();
+  const passTypeId = env.APPLE_WALLET_PASS_TYPE_ID!.trim();
+  const signerCertP12Buffer = decodeBase64Flexible(
+    env.APPLE_WALLET_SIGNER_CERT_P12_BASE64!
+  );
+  const signerCertPassword = env.APPLE_WALLET_SIGNER_CERT_PASSWORD!;
+  const wwdrCertPem = decodeWwdrCertToPem(env.APPLE_WALLET_WWDR_CERT_PEM_BASE64!);
+
+  if (signerCertP12Buffer.length < 32) {
+    throw new PulsoBackendError({
+      code: "CONFIGURATION_ERROR",
+      status: 503,
+      message: "Apple Wallet todavía no está configurado para este entorno.",
+      correlationId,
+    });
+  }
+
+  const webServiceUrl = normalizeAppleWebServiceUrl(
+    env.APPLE_WALLET_WEB_SERVICE_URL,
+    env.NEXT_PUBLIC_APP_URL
+  );
+
+  return {
+    teamId,
+    passTypeId,
+    signerCertP12Buffer,
+    signerCertPassword,
+    wwdrCertPem,
+    webServiceUrl,
+  };
+}
+
+/**
+ * Sanitizes a pass serial number into a safe, PII-free `.pkpass` attachment filename.
+ */
+export function sanitizePkpassFilename(serialNumber: string): string {
+  const safeSerial = serialNumber
+    .trim()
+    .replace(/[^A-Za-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48)
+    .toLowerCase();
+
+  return `appca-loyalty-${safeSerial || "pass"}.pkpass`;
+}
+
+export function isValidPngBuffer(buf: Buffer): boolean {
+  return buf.length > PNG_MAGIC.length && buf.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC);
 }
 
 /**
@@ -91,7 +218,7 @@ export function buildApplePassJson(params: {
     teamIdentifier: params.teamIdentifier,
     organizationName: context.businessName,
     description: context.programName,
-    webServiceURL: params.webServiceUrl.replace(/\/+$/, ""),
+    webServiceURL: normalizeAppleWebServiceUrl(params.webServiceUrl),
     authenticationToken: params.authenticationToken,
     backgroundColor: hexToAppleRgb(context.design.backgroundColor),
     foregroundColor: hexToAppleRgb(context.design.foregroundColor),
@@ -143,40 +270,310 @@ export function buildPassKitManifest(
   return manifest;
 }
 
+async function tryFetchRemotePng(
+  url: string | null | undefined,
+  fetchImpl: typeof fetch = fetch
+): Promise<Buffer | null> {
+  if (!url) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:") return null;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), REMOTE_ASSET_TIMEOUT_MS);
+  try {
+    const resp = await fetchImpl(parsed.toString(), {
+      method: "GET",
+      signal: controller.signal,
+    });
+    if (!resp.ok) return null;
+    const arrayBuf = await resp.arrayBuffer();
+    if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > MAX_REMOTE_ASSET_BYTES) {
+      return null;
+    }
+    const buf = Buffer.from(arrayBuf);
+    return isValidPngBuffer(buf) ? buf : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 /**
- * Entry point for `.pkpass` PKCS#7 signing.
- * Explicitly blocks signing when Apple Developer Pass Type ID certificates are not provisioned.
- * NEVER uses self-signed certificates as a substitute for valid Apple certificates.
+ * Loads required Apple Wallet PNG assets (`icon.png`, `icon@2x.png`, `logo.png`, `logo@2x.png`)
+ * from `public/wallet/apple/`, optionally overlaying a validated remote PNG logo.
+ */
+export async function loadApplePassAssets(params?: {
+  design?: WalletPassRenderContext["design"];
+  assetsDir?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<Record<string, Buffer>> {
+  const resolveAssetPath = (filename: string): string => {
+    if (params?.assetsDir) {
+      return path.join(/*turbopackIgnore: true*/ params.assetsDir, filename);
+    }
+    return path.join(process.cwd(), "public", "wallet", "apple", filename);
+  };
+
+  const requiredNames = ["icon.png", "icon@2x.png"] as const;
+  const optionalNames = ["logo.png", "logo@2x.png"] as const;
+  const assets: Record<string, Buffer> = {};
+
+  for (const name of requiredNames) {
+    const content = await fs.readFile(/*turbopackIgnore: true*/ resolveAssetPath(name));
+    if (!isValidPngBuffer(content)) {
+      throw new Error(`Bundled Apple Wallet asset ${name} is not a valid PNG.`);
+    }
+    assets[name] = content;
+  }
+
+  for (const name of optionalNames) {
+    try {
+      const content = await fs.readFile(/*turbopackIgnore: true*/ resolveAssetPath(name));
+      if (isValidPngBuffer(content)) {
+        assets[name] = content;
+      }
+    } catch {
+      // Optional asset missing; skip cleanly
+    }
+  }
+
+  if (params?.design?.logoUrl) {
+    const remoteLogo = await tryFetchRemotePng(
+      params.design.logoUrl,
+      params.fetchImpl
+    );
+    if (remoteLogo) {
+      assets["logo.png"] = remoteLogo;
+      assets["logo@2x.png"] = remoteLogo;
+    }
+  }
+
+  return assets;
+}
+
+async function runOpenSsl(
+  args: string[],
+  extraEnv?: Record<string, string>
+): Promise<void> {
+  await execFileAsync("openssl", args, {
+    timeout: OPENSSL_TIMEOUT_MS,
+    maxBuffer: 2 * 1024 * 1024,
+    env: {
+      ...process.env,
+      ...extraEnv,
+    },
+  });
+}
+
+async function extractP12WithOpenSsl(params: {
+  p12Path: string;
+  certOutPath: string;
+  keyOutPath: string;
+  password: string;
+}): Promise<void> {
+  const passEnv = { APPCA_P12_PASSWORD: params.password };
+
+  const runExtract = async (useLegacy: boolean) => {
+    const legacyFlag = useLegacy ? ["-legacy"] : [];
+    await runOpenSsl(
+      [
+        "pkcs12",
+        ...legacyFlag,
+        "-in",
+        params.p12Path,
+        "-clcerts",
+        "-nokeys",
+        "-out",
+        params.certOutPath,
+        "-passin",
+        "env:APPCA_P12_PASSWORD",
+      ],
+      passEnv
+    );
+    await runOpenSsl(
+      [
+        "pkcs12",
+        ...legacyFlag,
+        "-in",
+        params.p12Path,
+        "-nocerts",
+        "-nodes",
+        "-out",
+        params.keyOutPath,
+        "-passin",
+        "env:APPCA_P12_PASSWORD",
+      ],
+      passEnv
+    );
+  };
+
+  try {
+    await runExtract(false);
+  } catch {
+    // OpenSSL 3 requires `-legacy` for older macOS Keychain PKCS#12 exports (RC2/3DES)
+    await runExtract(true);
+  }
+}
+
+/**
+ * Signs `manifest.json` using OpenSSL `smime -sign` producing a detached PKCS#7 DER signature
+ * with the Apple WWDR intermediate certificate embedded.
+ * Uses an isolated per-request temporary directory that is always deleted in `finally`.
+ */
+export async function signManifestDetachedDer(params: {
+  manifestBuffer: Buffer;
+  signerCertP12Buffer: Buffer;
+  signerCertPassword: string;
+  wwdrCertPem: string;
+}): Promise<Buffer> {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "appca-pkpass-"));
+  try {
+    await fs.chmod(tmpDir, 0o700).catch(() => {});
+
+    const p12Path = path.join(tmpDir, "signer.p12");
+    const wwdrPath = path.join(tmpDir, "wwdr.pem");
+    const signerCertPath = path.join(tmpDir, "signer.pem");
+    const signerKeyPath = path.join(tmpDir, "signer.key");
+    const manifestPath = path.join(tmpDir, "manifest.json");
+    const signaturePath = path.join(tmpDir, "signature");
+
+    await Promise.all([
+      fs.writeFile(p12Path, params.signerCertP12Buffer, { mode: 0o600 }),
+      fs.writeFile(wwdrPath, params.wwdrCertPem, { mode: 0o600, encoding: "utf8" }),
+      fs.writeFile(manifestPath, params.manifestBuffer, { mode: 0o600 }),
+    ]);
+
+    await extractP12WithOpenSsl({
+      p12Path,
+      certOutPath: signerCertPath,
+      keyOutPath: signerKeyPath,
+      password: params.signerCertPassword,
+    });
+
+    await runOpenSsl([
+      "smime",
+      "-binary",
+      "-sign",
+      "-certfile",
+      wwdrPath,
+      "-signer",
+      signerCertPath,
+      "-inkey",
+      signerKeyPath,
+      "-in",
+      manifestPath,
+      "-out",
+      signaturePath,
+      "-outform",
+      "DER",
+    ]);
+
+    const signature = await fs.readFile(signaturePath);
+    if (signature.length === 0 || signature[0] !== 0x30) {
+      throw new Error("Generated PKCS#7 signature is not valid DER.");
+    }
+    return signature;
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Signs and packages a spec-compliant Apple Wallet `.pkpass` bundle on the server.
+ * Never logs or leaks certificates, private keys, passwords, or raw OpenSSL output.
  */
 export async function signAndPackageApplePass(params: {
   context: WalletPassRenderContext;
+  authenticationToken?: string;
   env?: EnvMap;
-}): Promise<{ pkpassBuffer: Buffer; filename: string }> {
-  const readiness = getAppleWalletSigningReadiness(params.env);
-  if (!readiness.ready) {
+  assetsDir?: string;
+  fetchImpl?: typeof fetch;
+  correlationId?: string;
+}): Promise<{
+  pkpassBuffer: Buffer;
+  filename: string;
+  authenticationToken: string;
+  passTypeIdentifier: string;
+  webServiceUrl: string;
+}> {
+  const config = getAppleWalletConfig(params.env, params.correlationId);
+
+  const authToken =
+    params.authenticationToken?.trim() ||
+    params.context.authToken?.trim() ||
+    generateOpaqueToken().rawToken;
+
+  if (authToken.length < 16) {
     throw new PulsoBackendError({
-      code: "CONFIGURATION_ERROR",
-      status: 503,
-      message:
-        "La firma de pases .pkpass para Apple Wallet está pendiente de certificados de Apple Developer (.p12 y WWDR). No se utilizan certificados autofirmados.",
-      details: {
-        pendingCertificate: true,
-        missingEnv: readiness.missing,
-      },
+      code: "INTERNAL_ERROR",
+      status: 500,
+      message: "No pudimos generar tu tarjeta de Apple Wallet. Intenta de nuevo.",
+      correlationId: params.correlationId,
     });
   }
 
-  // Once the user provisions valid Apple Developer Pass Type ID + .p12 + WWDR
-  // certificates, PKCS#7 detached signature + ZIP packaging will be executed here.
-  throw new PulsoBackendError({
-    code: "CONFIGURATION_ERROR",
-    status: 501,
-    message:
-      "Certificados detectados. Activa el empaquetador PKCS#7 (.pkpass) tras verificar el certificado de producción en entorno de pruebas con dispositivo iOS.",
-    details: {
-      serialNumber: params.context.serialNumber,
-    },
-  });
+  try {
+    const passJson = buildApplePassJson({
+      context: params.context,
+      passTypeIdentifier: config.passTypeId,
+      teamIdentifier: config.teamId,
+      webServiceUrl: config.webServiceUrl,
+      authenticationToken: authToken,
+    });
+
+    const passJsonBuffer = Buffer.from(JSON.stringify(passJson), "utf8");
+    const assets = await loadApplePassAssets({
+      design: params.context.design,
+      assetsDir: params.assetsDir,
+      fetchImpl: params.fetchImpl,
+    });
+
+    const passFiles: Record<string, Buffer> = {
+      ...assets,
+      "pass.json": passJsonBuffer,
+    };
+
+    const manifestObj = buildPassKitManifest(passFiles);
+    const manifestBuffer = Buffer.from(JSON.stringify(manifestObj), "utf8");
+
+    const signatureBuffer = await signManifestDetachedDer({
+      manifestBuffer,
+      signerCertP12Buffer: config.signerCertP12Buffer,
+      signerCertPassword: config.signerCertPassword,
+      wwdrCertPem: config.wwdrCertPem,
+    });
+
+    const pkpassBuffer = createPkpassZip({
+      ...passFiles,
+      "manifest.json": manifestBuffer,
+      signature: signatureBuffer,
+    });
+
+    return {
+      pkpassBuffer,
+      filename: sanitizePkpassFilename(params.context.serialNumber),
+      authenticationToken: authToken,
+      passTypeIdentifier: config.passTypeId,
+      webServiceUrl: config.webServiceUrl,
+    };
+  } catch (error) {
+    if (error instanceof PulsoBackendError) {
+      throw error;
+    }
+    // Never leak OpenSSL stderr, certificate paths, passwords, or Base64 content
+    throw new PulsoBackendError({
+      code: "INTERNAL_ERROR",
+      status: 500,
+      message: "No pudimos generar tu tarjeta de Apple Wallet. Intenta de nuevo.",
+      correlationId: params.correlationId,
+    });
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -207,8 +604,15 @@ export type ParsedPassKitRoute =
       kind: "unknown";
     };
 
-export function parsePassKitRoute(segments: string[]): ParsedPassKitRoute {
-  // Expected under `/api/wallet/apple/v1/[...passkit]`:
+export function parsePassKitRoute(rawSegments: string[]): ParsedPassKitRoute {
+  // Accept both `/api/wallet/apple/v1/devices/...` and `/api/wallet/apple/v1/v1/devices/...`
+  // (Apple PassKit appends `/v1/...` to `webServiceURL`, so stripping an optional leading `v1`
+  // keeps compatibility whether `APPLE_WALLET_WEB_SERVICE_URL` ends with `/apple` or `/apple/v1`).
+  const segments =
+    rawSegments.length > 1 && rawSegments[0] === "v1"
+      ? rawSegments.slice(1)
+      : rawSegments;
+
   // 1. devices/{deviceId}/registrations/{passTypeId}/{serialNumber}
   if (
     segments.length === 5 &&
@@ -260,6 +664,26 @@ export function extractApplePassAuthToken(headers: Headers): string | null {
   return match?.[1]?.trim() || null;
 }
 
+/**
+ * Constant-time comparison for SHA-256 hex hashes stored in `wallet_passes.auth_token_hash`.
+ */
+export function verifyApplePassTokenHash(
+  storedHash: string | null | undefined,
+  candidateHash: string
+): boolean {
+  if (!storedHash || !candidateHash) return false;
+  try {
+    const expectedBuf = Buffer.from(storedHash, "hex");
+    const actualBuf = Buffer.from(candidateHash, "hex");
+    if (expectedBuf.length === 0 || expectedBuf.length !== actualBuf.length) {
+      return false;
+    }
+    return timingSafeEqual(expectedBuf, actualBuf);
+  } catch {
+    return false;
+  }
+}
+
 // ----------------------------------------------------------------------------
 // Apple Wallet PassKit Coupon Pass & Promotional Pass Field Updates
 // ----------------------------------------------------------------------------
@@ -277,11 +701,6 @@ export interface AppleCouponPassContext {
   couponUrl?: string | null;
 }
 
-/**
- * Builds an Apple Wallet PassKit `coupon` style `pass.json`.
- * Signing remains honestly gated by `getAppleWalletSigningReadiness` until
- * real Apple Developer Pass Type ID certificates are provisioned.
- */
 export function buildAppleCouponPassJson(params: {
   context: AppleCouponPassContext;
   passTypeIdentifier: string;
@@ -297,7 +716,7 @@ export function buildAppleCouponPassJson(params: {
     teamIdentifier: params.teamIdentifier,
     organizationName: context.businessName,
     description: context.promotionTitle,
-    webServiceURL: params.webServiceUrl.replace(/\/+$/, ""),
+    webServiceURL: normalizeAppleWebServiceUrl(params.webServiceUrl),
     authenticationToken: params.authenticationToken,
     expirationDate: context.expiresAtIso,
     backgroundColor: hexToAppleRgb(context.backgroundColor),
@@ -341,11 +760,6 @@ export function buildAppleCouponPassJson(params: {
   };
 }
 
-/**
- * Builds PassKit-compliant promotional field update for a storeCard pass.
- * Apple Wallet only surfaces lock-screen alerts when a pass field with `changeMessage`
- * changes and the device fetches the new pass after a silent APNs ping.
- */
 export function buildApplePromotionalPassField(params: {
   campaignId: string;
   title: string;

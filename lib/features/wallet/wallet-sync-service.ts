@@ -1,8 +1,11 @@
 import type { InsForgeClient } from "@insforge/sdk";
 import { PulsoBackendError, normalizeInsForgeError } from "@/lib/insforge/errors";
+import { generateOpaqueToken } from "@/lib/security/pin";
 import type { LoyaltyProgramType } from "@/lib/types/domain";
 import {
+  getAppleWalletConfig,
   getAppleWalletSigningReadiness,
+  signAndPackageApplePass,
 } from "./apple-wallet";
 import {
   buildGoogleLoyaltyObjectId,
@@ -17,7 +20,7 @@ import {
   type WalletSyncOutcome,
 } from "./types";
 
-async function loadPassRenderContext(params: {
+export async function loadPassRenderContext(params: {
   adminClient: InsForgeClient;
   businessId: string;
   loyaltyAccountId: string;
@@ -66,7 +69,7 @@ async function loadPassRenderContext(params: {
 
   return {
     businessId,
-    businessName: biz?.name ?? "Pulso",
+    businessName: biz?.name ?? "Appca",
     programId: String(acc.program_id),
     programName: prog?.name ?? "Programa de lealtad",
     programType: prog?.type ?? "VISITS",
@@ -282,5 +285,159 @@ export async function issueGoogleWalletSaveLink(params: {
     classId: link.classId,
     objectId: link.objectId,
     appleStatus: getAppleWalletSigningReadiness(),
+  };
+}
+
+/**
+ * Signs and packages a real Apple Wallet `.pkpass` bundle for an authorized loyalty account
+ * and persists the hashed `authenticationToken` in `wallet_passes` for PassKit Web Service updates.
+ */
+export async function issueAppleWalletPass(params: {
+  adminClient: InsForgeClient;
+  businessId: string;
+  loyaltyAccountId: string;
+  qrCardToken: string;
+  env?: Record<string, string | undefined>;
+  correlationId?: string;
+}): Promise<{
+  pkpassBuffer: Buffer;
+  filename: string;
+  serialNumber: string;
+  passTypeIdentifier: string;
+}> {
+  // Validate Apple signing configuration upfront before querying or mutating DB state
+  getAppleWalletConfig(params.env, params.correlationId);
+
+  const ctx = await loadPassRenderContext({
+    adminClient: params.adminClient,
+    businessId: params.businessId,
+    loyaltyAccountId: params.loyaltyAccountId,
+    qrCardToken: params.qrCardToken,
+  });
+
+  const { rawToken: authToken, tokenHash: authTokenHash } = generateOpaqueToken();
+
+  const packaged = await signAndPackageApplePass({
+    context: ctx,
+    authenticationToken: authToken,
+    env: params.env,
+    correlationId: params.correlationId,
+  });
+
+  const existing = await params.adminClient.database
+    .from("wallet_passes")
+    .select("id")
+    .eq("loyalty_account_id", ctx.loyaltyAccountId)
+    .eq("platform", "APPLE")
+    .maybeSingle();
+
+  const nowIso = new Date().toISOString();
+  if (existing.data?.id) {
+    await params.adminClient.database
+      .from("wallet_passes")
+      .update({
+        external_identifier: packaged.passTypeIdentifier,
+        serial_number: ctx.serialNumber,
+        auth_token_hash: authTokenHash,
+        status: ctx.active ? "ACTIVE" : "REVOKED",
+        last_synced_version: ctx.balanceVersion,
+        last_synced_at: nowIso,
+      })
+      .eq("id", existing.data.id);
+  } else {
+    await params.adminClient.database.from("wallet_passes").insert([
+      {
+        business_id: params.businessId,
+        loyalty_account_id: ctx.loyaltyAccountId,
+        platform: "APPLE",
+        external_identifier: packaged.passTypeIdentifier,
+        serial_number: ctx.serialNumber,
+        auth_token_hash: authTokenHash,
+        status: ctx.active ? "ACTIVE" : "REVOKED",
+        last_synced_version: ctx.balanceVersion,
+        last_synced_at: nowIso,
+      },
+    ]);
+  }
+
+  return {
+    pkpassBuffer: packaged.pkpassBuffer,
+    filename: packaged.filename,
+    serialNumber: ctx.serialNumber,
+    passTypeIdentifier: packaged.passTypeIdentifier,
+  };
+}
+
+/**
+ * Generates the latest signed `.pkpass` for Apple Wallet's PassKit Web Service
+ * (`GET /v1/passes/{passTypeIdentifier}/{serialNumber}`).
+ * Reuses the verified `authenticationToken` from `Authorization: ApplePass ...`
+ * and mints a fresh active 256-bit QR token so the updated pass remains scannable at checkout.
+ */
+export async function buildLatestAppleWalletPass(params: {
+  adminClient: InsForgeClient;
+  walletPassId: string;
+  businessId: string;
+  loyaltyAccountId: string;
+  authenticationToken: string;
+  env?: Record<string, string | undefined>;
+  correlationId?: string;
+}): Promise<{
+  pkpassBuffer: Buffer;
+  filename: string;
+  balanceVersion: number;
+}> {
+  getAppleWalletConfig(params.env, params.correlationId);
+
+  const { rawToken: freshQrToken, tokenHash: freshQrTokenHash } =
+    generateOpaqueToken();
+
+  const tokenInsert = await params.adminClient.database
+    .from("loyalty_card_tokens")
+    .insert([
+      {
+        business_id: params.businessId,
+        loyalty_account_id: params.loyaltyAccountId,
+        token_hash: freshQrTokenHash,
+        status: "ACTIVE",
+      },
+    ]);
+
+  if (tokenInsert.error) {
+    throw normalizeInsForgeError(
+      tokenInsert.error,
+      "No fue posible actualizar el pase digital.",
+      params.correlationId
+    );
+  }
+
+  const ctx = await loadPassRenderContext({
+    adminClient: params.adminClient,
+    businessId: params.businessId,
+    loyaltyAccountId: params.loyaltyAccountId,
+    qrCardToken: freshQrToken,
+  });
+
+  const packaged = await signAndPackageApplePass({
+    context: ctx,
+    authenticationToken: params.authenticationToken,
+    env: params.env,
+    correlationId: params.correlationId,
+  });
+
+  await params.adminClient.database
+    .from("wallet_passes")
+    .update({
+      external_identifier: packaged.passTypeIdentifier,
+      status: ctx.active ? "ACTIVE" : "REVOKED",
+      last_synced_version: ctx.balanceVersion,
+      last_synced_at: new Date().toISOString(),
+    })
+    .eq("id", params.walletPassId);
+
+  return {
+    pkpassBuffer: packaged.pkpassBuffer,
+    filename: packaged.filename,
+    balanceVersion: ctx.balanceVersion,
   };
 }

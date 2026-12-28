@@ -1,7 +1,10 @@
 import { cookies } from "next/headers";
 import { z } from "zod";
-import { getAppleWalletSigningReadiness } from "@/lib/features/wallet/apple-wallet";
-import { issueGoogleWalletSaveLink } from "@/lib/features/wallet/wallet-sync-service";
+import { isAppleWalletSigningConfigured } from "@/lib/features/wallet/apple-wallet";
+import {
+  issueAppleWalletPass,
+  issueGoogleWalletSaveLink,
+} from "@/lib/features/wallet/wallet-sync-service";
 import { jsonError, jsonSuccess } from "@/lib/http/api-response";
 import { createInsForgeAdminClient } from "@/lib/insforge/admin-client";
 import { PulsoBackendError, createCorrelationId } from "@/lib/insforge/errors";
@@ -115,20 +118,32 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     if (parsed.platform === "APPLE") {
-      const appleStatus = getAppleWalletSigningReadiness();
-      return jsonSuccess(
-        {
-          platform: "APPLE",
-          saveUrl: null,
-          addToGoogleWalletUrl: null,
-          appleStatus,
-          message: appleStatus.ready
-            ? "Los certificados de Apple Wallet están detectados; el empaquetado .pkpass requiere activación final en entorno iOS."
-            : "Apple Wallet aún no está habilitado para este negocio (pendiente de certificados de Apple Developer). Puedes usar Google Wallet o mostrar tu código en caja.",
+      if (!isAppleWalletSigningConfigured()) {
+        throw new PulsoBackendError({
+          code: "CONFIGURATION_ERROR",
+          status: 503,
+          message: "Apple Wallet todavía no está configurado para este entorno.",
+          correlationId,
+        });
+      }
+
+      const issued = await issueAppleWalletPass({
+        adminClient,
+        businessId: resolvedBusinessId,
+        loyaltyAccountId: parsed.loyaltyAccountId,
+        qrCardToken: parsed.qrCardToken,
+        correlationId,
+      });
+
+      return new Response(new Uint8Array(issued.pkpassBuffer), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/vnd.apple.pkpass",
+          "Content-Disposition": `attachment; filename="${issued.filename}"`,
+          "Cache-Control": "no-store",
+          "x-correlation-id": correlationId,
         },
-        200,
-        correlationId
-      );
+      });
     }
 
     const result = await issueGoogleWalletSaveLink({

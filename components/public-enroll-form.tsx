@@ -10,6 +10,10 @@ import {
 } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { AppcaWordmark } from "@/components/appca-wordmark";
+import {
+  APPLE_WALLET_GENERATION_ERROR_MESSAGE,
+  requestAppleWalletPassBlob,
+} from "@/lib/api/apple-wallet-client";
 import { apiRequest } from "@/lib/api/dashboard-client";
 
 interface PublicProgramInfo {
@@ -138,9 +142,44 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
     setIssuingPlatform(platform);
     setWalletSaveUrl(null);
     setWalletStatusTone("info");
-    setWalletStatus("Solicitando pase digital...");
+    setWalletStatus(
+      platform === "APPLE"
+        ? "Generando tu tarjeta de Apple Wallet..."
+        : "Solicitando pase digital..."
+    );
 
     try {
+      if (platform === "APPLE") {
+        const result = await requestAppleWalletPassBlob({
+          businessId: enrolled.loyaltyAccount.business_id,
+          loyaltyAccountId: enrolled.loyaltyAccount.id,
+          qrCardToken: enrolled.qrCardToken,
+        });
+
+        if (!result.ok) {
+          setWalletStatusTone("error");
+          setWalletStatus(result.message);
+          return;
+        }
+
+        const objectUrl = URL.createObjectURL(result.blob);
+        try {
+          const anchor = document.createElement("a");
+          anchor.href = objectUrl;
+          anchor.download = result.filename;
+          anchor.rel = "noopener noreferrer";
+          document.body.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+        } finally {
+          window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+        }
+
+        setWalletStatusTone("success");
+        setWalletStatus(result.message);
+        return;
+      }
+
       const res = await apiRequest<{
         saveUrl?: string | null;
         addToGoogleWalletUrl?: string | null;
@@ -151,7 +190,7 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
           businessId: enrolled.loyaltyAccount.business_id,
           loyaltyAccountId: enrolled.loyaltyAccount.id,
           qrCardToken: enrolled.qrCardToken,
-          platform,
+          platform: "GOOGLE",
         }),
       });
 
@@ -180,7 +219,11 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
       }
     } catch {
       setWalletStatusTone("error");
-      setWalletStatus("No fue posible generar tu pase digital. Intenta de nuevo.");
+      setWalletStatus(
+        platform === "APPLE"
+          ? APPLE_WALLET_GENERATION_ERROR_MESSAGE
+          : "No fue posible generar tu pase digital. Intenta de nuevo."
+      );
     } finally {
       setIssuingPlatform(null);
     }
@@ -277,7 +320,7 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
                   <Smartphone className="h-4 w-4" />
                   <span>
                     {issuingPlatform === "APPLE"
-                      ? "Verificando..."
+                      ? "Generando pase..."
                       : "Apple Wallet"}
                   </span>
                 </button>
