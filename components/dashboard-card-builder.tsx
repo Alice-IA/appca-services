@@ -273,7 +273,7 @@ export function DashboardCardBuilder({
           setUploadError(
             payload && !payload.ok && payload.error?.message
               ? payload.error.message
-              : "No se pudo subir la imagen a InsForge Storage.",
+              : "No se pudo cargar la imagen. Intenta de nuevo.",
           );
           return;
         }
@@ -1131,7 +1131,7 @@ export function DashboardCardBuilder({
                     <p className={SECTION_LABEL_CLASS}>Imágenes</p>
                     {uploadingAsset && (
                       <span className="font-mono text-[11px] text-[#c84b28]">
-                        Subiendo imagen a Storage...
+                        Subiendo imagen...
                       </span>
                     )}
                   </div>

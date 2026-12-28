@@ -59,7 +59,7 @@ export async function invokeInsForgeEdgeFunction<T = unknown>(params: {
     throw new PulsoBackendError({
       code: "EXTERNAL_PROVIDER_ERROR",
       status: 502,
-      message: `No fue posible invocar la Edge Function '${params.slug}' en InsForge.`,
+      message: "No fue posible completar la operación en este momento. Intenta de nuevo.",
       correlationId,
       cause: err,
     });

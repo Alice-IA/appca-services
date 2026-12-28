@@ -46,7 +46,7 @@ export function getGoogleWalletConfig(env: EnvMap = process.env): GoogleWalletCo
     throw new PulsoBackendError({
       code: "CONFIGURATION_ERROR",
       message:
-        "Credenciales de Google Wallet no configuradas (GOOGLE_WALLET_ISSUER_ID, GOOGLE_WALLET_SERVICE_ACCOUNT_EMAIL, GOOGLE_WALLET_PRIVATE_KEY).",
+        "Google Wallet no está disponible por ahora.",
     });
   }
 
@@ -55,7 +55,7 @@ export function getGoogleWalletConfig(env: EnvMap = process.env): GoogleWalletCo
       code: "CONFIGURATION_ERROR",
       status: 503,
       message:
-        "GOOGLE_WALLET_ISSUER_ID no es un Issuer ID válido de Google Wallet (debe ser un número entero de hasta 19 dígitos obtenido en Google Pay & Wallet Console, no el client_id de la cuenta de servicio).",
+        "Google Wallet no está configurado correctamente. Intenta de nuevo más tarde.",
     });
   }
 

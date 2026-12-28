@@ -188,7 +188,7 @@ export function DashboardBranches({
         delete next[selectedBranch.id];
         return next;
       });
-      setSavedNotice("Cambios guardados en PostgreSQL.");
+      setSavedNotice("Cambios guardados.");
     } finally {
       setSavingId(null);
     }
@@ -361,7 +361,7 @@ export function DashboardBranches({
           <p className="mt-1 text-[13.5px] text-[#17171d]/55">
             {backendConfigured
               ? "Agrega tu primera sucursal con el botón «+ Agregar» de arriba."
-              : "Conecta tu instancia de InsForge para administrar tus sucursales."}
+              : "Las sucursales no están disponibles por ahora. Intenta de nuevo en unos minutos."}
           </p>
         </div>
       ) : (

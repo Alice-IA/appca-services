@@ -19,7 +19,7 @@ export function getResendConfig(env: EnvMap = process.env): ResendConfig {
     throw new PulsoBackendError({
       code: "CONFIGURATION_ERROR",
       status: 503,
-      message: "RESEND_API_KEY no está configurada en el entorno de servidor.",
+      message: "El envío de correo no está disponible por ahora.",
     });
   }
 

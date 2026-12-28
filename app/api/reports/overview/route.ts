@@ -38,7 +38,7 @@ function buildUnconfiguredEmptyPayload(params: {
   return {
     source: "unconfigured",
     businessId: null,
-    businessName: "Sin conexión a InsForge",
+    businessName: "Sin conexión",
     period,
     filters: {
       branchId: null,
@@ -49,9 +49,9 @@ function buildUnconfiguredEmptyPayload(params: {
     },
     hasEnoughData: false,
     summary: {
-      headline: "Conecta InsForge para consultar tus informes reales.",
+      headline: "Los informes no están disponibles en este momento.",
       subheadline:
-        "No se muestran cifras ficticias: configura NEXT_PUBLIC_INSFORGE_URL y las migraciones SQL para activar la analítica comercial.",
+        "Intenta de nuevo en unos minutos para consultar tus métricas.",
       returningDeltaPp: null,
       avgTicketDeltaPct: null,
       activityTrend: "INSUFFICIENT_DATA",

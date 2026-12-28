@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { InsForgeClient } from "@insforge/sdk";
 import { getInsForgeAdminEnv } from "@/lib/insforge/env";
 import { PulsoBackendError, createCorrelationId } from "@/lib/insforge/errors";
+import { buildStructuredLog, emitStructuredLog } from "@/lib/observability/logger";
 import { requireBusinessRole } from "@/lib/security/tenant-auth";
 import { uuidSchema } from "@/lib/validation/pulso-schemas";
 
@@ -182,12 +183,23 @@ export async function uploadBrandAsset(params: {
     });
 
     if ("errorMessage" in directResult) {
+      emitStructuredLog(
+        buildStructuredLog({
+          level: "error",
+          module: "brand-asset-service",
+          action: "upload_failed",
+          correlationId,
+          message: directResult.errorMessage || uploadResp.error?.message || "Brand asset upload failed.",
+          metadata: {
+            bucket: BRAND_ASSETS_BUCKET,
+            assetKind: params.assetKind,
+            objectPath,
+          },
+        })
+      );
       throw new PulsoBackendError({
         code: "INTERNAL_ERROR",
-        message:
-          directResult.errorMessage ||
-          uploadResp.error?.message ||
-          "No se pudo subir la imagen al almacenamiento de InsForge.",
+        message: "No se pudo cargar la imagen. Intenta de nuevo.",
         correlationId,
         cause: uploadResp.error,
       });

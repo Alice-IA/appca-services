@@ -255,7 +255,7 @@ export function DashboardUsers({
       setModalStep("pin");
       onMutated?.();
     } catch {
-      setFeedbackError("No fue posible crear el usuario en InsForge.");
+      setFeedbackError("No se pudo crear el usuario. Intenta de nuevo.");
     } finally {
       setCreating(false);
     }
@@ -510,8 +510,8 @@ export function DashboardUsers({
           <div className="mb-4 flex items-center gap-2 text-[13px] text-[#17171d]/65">
             <Shield className="h-4 w-4 text-[#d94f26]" />
             <span>
-              Los roles OWNER, ADMIN y EMPLOYEE se validan mediante RLS en
-              PostgreSQL. Solo el OWNER puede modificar permisos.
+              Los permisos de OWNER, ADMIN y EMPLOYEE se controlan según tu rol.
+              Solo el OWNER puede modificarlos.
             </span>
           </div>
 
@@ -528,7 +528,7 @@ export function DashboardUsers({
             <div className="rounded-2xl border border-dashed border-[#18181f]/12 bg-[#fcf9fa] px-6 py-12 text-center text-[13px] text-[#17171d]/55">
               {backendConfigured
                 ? "No se encontraron miembros administrativos."
-                : "Conecta InsForge para gestionar roles administrativos."}
+                : "La gestión de roles no está disponible por ahora."}
             </div>
           ) : (
             <div className="divide-y divide-[#18181f]/8 overflow-hidden rounded-2xl border border-[#18181f]/10 bg-white">
@@ -611,8 +611,8 @@ export function DashboardUsers({
               </p>
               <p className="mt-1 text-[13px] text-[#17171d]/55">
                 {backendConfigured
-                  ? "Añade un miembro de tu equipo para generar su PIN de caja de 4 dígitos (almacenado con hash seguro)."
-                  : "Conecta tu instancia de InsForge para administrar operadores de caja."}
+                  ? "Añade un miembro de tu equipo para generar su PIN de caja de 4 dígitos."
+                  : "La gestión de operadores no está disponible por ahora."}
               </p>
               <button
                 type="button"

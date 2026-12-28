@@ -139,7 +139,7 @@ function mapPgOrHttpCode(raw: RawProviderError): {
 
 export function normalizeInsForgeError(
   error: unknown,
-  fallbackMessage = "Ocurrió un error al comunicarse con el backend de Appca.",
+  fallbackMessage = "Ocurrió un error en Appca. Intenta de nuevo.",
   correlationId?: string
 ): PulsoBackendError {
   if (error instanceof PulsoBackendError) {
@@ -186,7 +186,7 @@ export function okResult<T>(
 
 export function unwrapSdkResponse<T>(
   response: { data: T | null; error: unknown },
-  contextMessage = "La operación en InsForge falló.",
+  contextMessage = "No se pudo completar la operación. Intenta de nuevo.",
   correlationId?: string
 ): T {
   if (response.error) {

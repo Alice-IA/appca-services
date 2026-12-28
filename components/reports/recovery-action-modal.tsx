@@ -81,7 +81,7 @@ export function RecoveryActionModal({
     if (!businessId) {
       setFeedback({
         tone: "info",
-        text: "El envío real requiere conectar InsForge y configurar el canal seleccionado (Resend, Apple Wallet o Google Wallet). No se simuló ningún envío.",
+        text: "El envío no está disponible en este momento. Verifica que el canal seleccionado (correo, Apple Wallet o Google Wallet) esté habilitado e intenta de nuevo.",
       });
       return;
     }

@@ -248,7 +248,7 @@ export function ScanPortal({ branchSlug }: { branchSlug: string }) {
 
       if (error || !data?.accessToken) {
         setErrorMsg(
-          "Credenciales de administrador incorrectas o InsForge no disponible."
+          "Credenciales de administrador incorrectas o el servicio no está disponible."
         );
         return;
       }
@@ -263,7 +263,7 @@ export function ScanPortal({ branchSlug }: { branchSlug: string }) {
       setSuccessMsg("Dispositivo autorizado. Ahora inicia tu turno con PIN.");
     } catch {
       setErrorMsg(
-        "No fue posible autorizar el dispositivo. Revisa la conexión a InsForge."
+        "No fue posible autorizar el dispositivo. Revisa tu conexión e intenta de nuevo."
       );
     } finally {
       setAuthorizingDevice(false);

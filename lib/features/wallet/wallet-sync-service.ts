@@ -228,7 +228,7 @@ export async function issueGoogleWalletSaveLink(params: {
       code: "CONFIGURATION_ERROR",
       status: 503,
       message:
-        "Google Wallet no está configurado todavía. Define GOOGLE_WALLET_ISSUER_ID, GOOGLE_WALLET_SERVICE_ACCOUNT_EMAIL y GOOGLE_WALLET_PRIVATE_KEY.",
+        "Google Wallet aún no está disponible. Intenta de nuevo más tarde.",
     });
   }
 

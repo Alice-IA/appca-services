@@ -48,7 +48,7 @@ function mapOAuthErrorMessage(oauthErr: string | null | undefined): string | nul
     return "Se canceló el inicio de sesión con Google.";
   }
   if (oauthErr === "not_configured") {
-    return "InsForge aún no está configurado en este entorno para iniciar sesión con Google.";
+    return "El inicio de sesión con Google no está disponible en este momento. Intenta con tu correo o vuelve más tarde.";
   }
   if (oauthErr === "missing_code_or_verifier") {
     return "La sesión temporal de Google expiró. Intenta continuar con Google nuevamente.";
@@ -110,7 +110,7 @@ export function AuthCard({
 
     if (!backendConfigured) {
       setErrorMessage(
-        "InsForge aún no está configurado en este entorno. No se puede iniciar sesión ni simular autenticación."
+        "El inicio de sesión no está disponible en este momento. Intenta de nuevo en unos minutos."
       );
       return;
     }
@@ -167,7 +167,7 @@ export function AuthCard({
 
   const handleGoogleDisabledClick = () => {
     setErrorMessage(
-      "InsForge aún no está configurado en este entorno. Configura las variables de InsForge para habilitar Google OAuth."
+      "El inicio de sesión con Google no está disponible en este momento. Intenta con tu correo o vuelve más tarde."
     );
     setInfoMessage(null);
   };
@@ -242,8 +242,8 @@ export function AuthCard({
           {!backendConfigured && (
             <div className="mb-4 space-y-2 rounded-xl border border-[#d94f26]/20 bg-[#fef2ed] px-3.5 py-2.5 text-[12px] text-[#9a3412]">
               <p>
-                Backend pendiente de configuración. El inicio de sesión real se
-                activará automáticamente al configurar InsForge.
+                El inicio de sesión no está disponible en este momento. Intenta
+                de nuevo en unos minutos.
               </p>
               {process.env.NODE_ENV !== "production" && (
                 <Link

@@ -65,15 +65,15 @@ export function ConnectionStatusBanner({
           <div className="space-y-1">
             <p className="font-semibold">
               {isUnreachable
-                ? "Sin conexión con InsForge"
-                : "Configuración de backend pendiente (modo solo lectura)"}
+                ? "Sin conexión con Appca"
+                : "Servicio en modo solo lectura"}
             </p>
             <p className="text-[12px] opacity-85">{status.userMessage}</p>
 
             {status.environment !== "production" && (
               <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px]">
                 <IntegrationChip
-                  label="InsForge"
+                  label="Appca"
                   ready={
                     status.insforge.publicConfigured &&
                     status.insforge.adminConfigured

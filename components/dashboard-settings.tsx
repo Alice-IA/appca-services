@@ -102,14 +102,14 @@ export function DashboardSettings({
         setFeedbackErr(
           payload && !payload.ok && payload.error?.message
             ? payload.error.message
-            : "No se pudo subir el logotipo."
+            : "No se pudo cargar el logotipo. Intenta de nuevo"
         );
         return;
       }
       setLogoUrl(payload.data.url);
       setFeedbackOk("Logotipo cargado. Guarda la configuración para aplicarlo.");
     } catch {
-      setFeedbackErr("Error al subir el logotipo.");
+      setFeedbackErr("No se pudo cargar el logotipo. Intenta de nuevo");
     } finally {
       setUploadingLogo(false);
     }
@@ -146,7 +146,7 @@ export function DashboardSettings({
         setFeedbackErr(res.error.message);
         return;
       }
-      setFeedbackOk("Configuración del negocio guardada en PostgreSQL.");
+      setFeedbackOk("Configuración del negocio guardada");
       onSaved();
     } finally {
       setSavingBiz(false);
@@ -322,7 +322,7 @@ export function DashboardSettings({
             </p>
             <p className="text-[11.5px] text-[#17171d]/55">
               {logoUrl
-                ? "Logotipo cargado en InsForge Storage."
+                ? "Logotipo cargado"
                 : "PNG, JPG o WEBP (máx. 2 MB)."}
             </p>
           </div>

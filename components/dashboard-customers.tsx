@@ -434,7 +434,7 @@ export function DashboardCustomers({
           <p className="mt-1 max-w-sm text-[13px] text-[#17171d]/55">
             {backendConfigured
               ? "Cuando tus clientes escaneen el QR de inscripción de una tarjeta activa o los registres manualmente, aparecerán aquí."
-              : "Conecta tu instancia de InsForge para consultar y gestionar tus clientes reales."}
+              : "No podemos mostrar tus clientes en este momento. Intenta de nuevo en unos minutos."}
           </p>
         </div>
       ) : (

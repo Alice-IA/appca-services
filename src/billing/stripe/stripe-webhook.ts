@@ -344,7 +344,7 @@ export async function processStripeWebhookEvent(params: {
       }
       throw new PulsoBackendError({
         code: "DATABASE_ERROR",
-        message: "No se pudo registrar el evento de webhook en PostgreSQL.",
+        message: "No se pudo registrar el evento de pago.",
         correlationId,
         cause: insertEv.error,
       });

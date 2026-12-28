@@ -427,7 +427,7 @@ export function DashboardShell() {
     if (savingCard) return;
     if (!backendConfigured || !activeBusinessId) {
       setBackendError(
-        "Conecta InsForge para crear o modificar tarjetas reales en PostgreSQL.",
+        "No fue posible guardar la tarjeta en este momento. Intenta de nuevo en unos minutos.",
       );
       return;
     }
@@ -506,7 +506,7 @@ export function DashboardShell() {
 
   const handleDuplicateCard = async (card: CardDraft) => {
     if (!backendConfigured || !activeBusinessId) {
-      setBackendError("Conecta InsForge para duplicar programas.");
+      setBackendError("No fue posible duplicar el programa en este momento. Intenta de nuevo en unos minutos.");
       return;
     }
     setBackendError(null);
@@ -533,7 +533,7 @@ export function DashboardShell() {
     if (!confirmAction) return;
     if (!backendConfigured || !activeBusinessId) {
       setBackendError(
-        "Conecta InsForge para ejecutar cambios persistentes en tus tarjetas.",
+        "No fue posible aplicar este cambio en este momento. Intenta de nuevo en unos minutos.",
       );
       closeConfirmModal();
       return;
@@ -585,7 +585,7 @@ export function DashboardShell() {
   const handleAddBranch = async (branch: BranchItem) => {
     if (!backendConfigured || !activeBusinessId) {
       setBackendError(
-        "Conecta InsForge para registrar sucursales en PostgreSQL.",
+        "No fue posible registrar la sucursal en este momento. Intenta de nuevo en unos minutos.",
       );
       return;
     }
@@ -612,7 +612,7 @@ export function DashboardShell() {
   const handleSaveBranch = async (branch: BranchItem) => {
     if (!backendConfigured || !activeBusinessId) {
       setBackendError(
-        "Conecta InsForge para actualizar sucursales en PostgreSQL.",
+        "No fue posible actualizar la sucursal en este momento. Intenta de nuevo en unos minutos.",
       );
       return;
     }
@@ -641,7 +641,7 @@ export function DashboardShell() {
   const handleDeleteBranch = async (id: string) => {
     if (!backendConfigured || !activeBusinessId) {
       setBackendError(
-        "Conecta InsForge para desactivar sucursales en PostgreSQL.",
+        "No fue posible desactivar la sucursal en este momento. Intenta de nuevo en unos minutos.",
       );
       return;
     }
@@ -779,7 +779,7 @@ export function DashboardShell() {
 
           {!(backendConfigured && businesses.length > 0) && (
             <span className="hidden rounded-full border border-[#d94f26]/20 bg-[#fef2ed] px-2.5 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.06em] text-[#c84b28] sm:inline-block">
-              Backend no configurado
+              Servicio no disponible
             </span>
           )}
         </div>
@@ -1006,7 +1006,7 @@ export function DashboardShell() {
                     title={
                       backendConfigured
                         ? "Crear una nueva tarjeta"
-                        : "Configura InsForge para crear tarjetas"
+                        : "Servicio no disponible por ahora"
                     }
                     className="inline-flex cursor-pointer items-center gap-1.5 rounded-[7px] bg-[#d94f26] px-4 py-2 text-[13px] font-medium text-white shadow-[0_2px_10px_rgba(217,79,38,0.25)] transition-colors hover:bg-[#c84b28] disabled:cursor-not-allowed disabled:opacity-45"
                   >

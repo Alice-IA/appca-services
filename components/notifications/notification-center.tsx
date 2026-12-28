@@ -588,7 +588,7 @@ export function NotificationCenter({
                 value: effectiveData
                   ? `${effectiveData.summary.campaignsQuotaUsed} / ${effectiveData.summary.campaignsQuotaLimit}`
                   : "—",
-                sub: "Controlado en PostgreSQL según tu suscripción",
+                sub: "Según tu plan actual",
               },
               {
                 label: "Canales configurados",
@@ -632,7 +632,7 @@ export function NotificationCenter({
               <p className="mt-1 text-[13px] text-[#17171d]/55">
                 {backendConfigured
                   ? "Crea una campaña con o sin cupón limitado para incentivar visitas en horarios clave."
-                  : "Conecta InsForge para gestionar campañas promocionales reales."}
+                  : "Las campañas promocionales no están disponibles por ahora."}
               </p>
             </div>
           ) : (
@@ -1078,7 +1078,7 @@ export function NotificationCenter({
                       onChange={(e) => setAttachPromo(e.target.checked)}
                       className="accent-[#d94f26]"
                     />
-                    <span>Adjuntar promoción / cupón canjeable validado por backend</span>
+                    <span>Adjuntar promoción o cupón canjeable</span>
                   </label>
 
                   {attachPromo && (

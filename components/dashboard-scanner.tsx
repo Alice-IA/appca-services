@@ -496,9 +496,8 @@ export function DashboardScanner({
     <div className="space-y-6">
       {!backendConfigured && (
         <div className="rounded-xl border border-[#d94f26]/20 bg-[#fef2ed] px-4 py-3 text-[13px] text-[#9a3412]">
-          El escáner operativo y el libro mayor requieren conectar InsForge en{" "}
-          <code className="font-mono">.env.local</code>. No se simulan transacciones ni
-          saldos locales.
+          El escáner operativo no está disponible en este momento. Intenta de
+          nuevo en unos minutos.
         </div>
       )}
 
@@ -946,8 +945,7 @@ export function DashboardScanner({
               Historial reciente de transacciones
             </h2>
             <p className="text-[12px] text-[#17171d]/55">
-              Movimientos reales registrados en PostgreSQL con trazabilidad por
-              empleado y sucursal.
+              Movimientos registrados con trazabilidad por empleado y sucursal.
             </p>
           </div>
           {backendConfigured && (

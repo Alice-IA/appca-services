@@ -368,7 +368,7 @@ export async function createBillingCheckoutSession(params: {
     throw new PulsoBackendError({
       code: "CONFIGURATION_ERROR",
       status: 503,
-      message: `Falta sincronizar billing_prices.stripe_price_id en PostgreSQL para ${product.code} / ${parsed.planCode} (${parsed.interval}).`,
+      message: `Este plan todavía no está disponible para pago (${parsed.planCode}, ${parsed.interval}). Intenta de nuevo más tarde.`,
       correlationId,
     });
   }
@@ -725,7 +725,7 @@ export async function changeOrganizationSubscriptionPlan(params: {
     throw new PulsoBackendError({
       code: "CONFIGURATION_ERROR",
       status: 503,
-      message: `Falta sincronizar billing_prices.stripe_price_id en PostgreSQL para ${product.code} / ${targetPlanCode} (${targetInterval}).`,
+      message: `Este plan todavía no está disponible para pago (${targetPlanCode}, ${targetInterval}). Intenta de nuevo más tarde.`,
       correlationId,
     });
   }

@@ -330,10 +330,9 @@ export function DashboardBilling({
           <div>
             <p className="font-semibold">Stripe pendiente de configuración</p>
             <p className="mt-0.5 text-amber-800/90">
-              Agrega tus llaves de prueba de Stripe y sincroniza los Price IDs
-              en PostgreSQL (`billing_prices.stripe_price_id`) para habilitar
-              Checkout y el Portal de Facturación. No se simulan cobros ni
-              suscripciones activas.
+              Los pagos aún no están habilitados en este entorno. Cuando la
+              configuración de Stripe esté lista podrás gestionar tu plan y
+              facturación aquí.
             </p>
           </div>
         </div>

@@ -10,7 +10,7 @@ export async function POST(request: Request): Promise<Response> {
   } catch (error) {
     return jsonError(
       error,
-      "No fue posible refrescar la sesión de InsForge.",
+      "No pudimos renovar tu sesión. Inicia sesión de nuevo.",
       correlationId
     );
   }

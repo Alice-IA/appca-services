@@ -155,7 +155,7 @@ export function DashboardCardDetail({
 
   const handleExportMovements = async () => {
     if (!backendConfigured || !businessId) {
-      triggerToast("Conecta InsForge para exportar movimientos reales en CSV.");
+      triggerToast("La exportación de movimientos no está disponible por ahora. Intenta de nuevo más tarde.");
       return;
     }
     setExportingCsv(true);
@@ -514,7 +514,7 @@ export function DashboardCardDetail({
               <div className="flex min-h-[140px] items-center justify-center text-center text-[13.5px] text-[#17171d]/45">
                 {backendConfigured
                   ? "Todavía no hay movimientos registrados para esta tarjeta en este periodo."
-                  : "Conecta InsForge para consultar movimientos reales de esta tarjeta."}
+                  : "Los movimientos de esta tarjeta no están disponibles por ahora."}
               </div>
             ) : (
               <div className="mt-3 divide-y divide-[#18181f]/6 text-[13px]">

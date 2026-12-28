@@ -129,7 +129,7 @@ export const AUTH_COPY: Record<Locale, AuthCopy> = {
     hidePassword: "Ocultar contraseña",
     loginSuccessTitle: "Sesión iniciada",
     loginSuccessDesc:
-      "Validación lista para conectar tu backend de autenticación.",
+      "Validación lista para iniciar sesión en Appca.",
     signupSuccessTitle: "Cuenta creada",
     signupSuccessDesc:
       "Tus datos están listos para registrarse en Appca.",
@@ -174,7 +174,7 @@ export const AUTH_COPY: Record<Locale, AuthCopy> = {
     hidePassword: "Hide password",
     loginSuccessTitle: "Signed in",
     loginSuccessDesc:
-      "Form validated and ready to connect to your auth backend.",
+      "Form validated and ready to sign in to Appca.",
     signupSuccessTitle: "Account created",
     signupSuccessDesc:
       "Your details are ready to be registered with Appca.",

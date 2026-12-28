@@ -121,11 +121,11 @@ export function evaluateSystemConfigStatus(params?: {
     userMessage =
       nodeEnv === "production"
         ? "El servicio está temporalmente no disponible. Intenta nuevamente en unos minutos."
-        : "Backend InsForge pendiente de configuración en `.env.local`. Las operaciones de escritura permanecen deshabilitadas.";
+        : "El servicio aún no está listo en este entorno. Por ahora el panel está en modo solo lectura.";
   } else if (params?.reachable === false) {
     state = "INSFORGE_UNREACHABLE";
     userMessage =
-      "No fue posible conectar con el servidor de datos de Appca. Verifica la conectividad e intenta nuevamente.";
+      "No pudimos conectar con Appca. Revisa tu conexión e intenta de nuevo.";
   } else if (params?.authenticated === false) {
     state = "UNAUTHENTICATED";
     userMessage = "Inicia sesión para acceder al panel de tu negocio.";
@@ -134,7 +134,7 @@ export function evaluateSystemConfigStatus(params?: {
     userMessage = "Tu cuenta no tiene permisos para acceder a este recurso.";
   } else {
     state = "CONNECTED";
-    userMessage = "Conectado a InsForge.";
+    userMessage = "Conectado a Appca.";
   }
 
   return {

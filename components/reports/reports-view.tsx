@@ -404,7 +404,7 @@ export function ReportsView({ businessId = null, embedded = false }: ReportsView
               </div>
               {data.source === "unconfigured" && (
                 <span className="rounded-full border border-[#d94f26]/25 bg-white px-3 py-1 font-mono text-[10.5px] text-[#c84b28]">
-                  Requiere InsForge en .env.local
+                  Servicio no disponible por ahora
                 </span>
               )}
             </div>

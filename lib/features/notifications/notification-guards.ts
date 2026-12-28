@@ -50,7 +50,7 @@ export function getChannelProviderReadiness(
       : {
           channel,
           configured: false,
-          reason: "Falta configurar RESEND_API_KEY en el servidor.",
+          reason: "El envío de correo aún no está habilitado.",
         };
   }
 
@@ -60,7 +60,7 @@ export function getChannelProviderReadiness(
       : {
           channel,
           configured: false,
-          reason: "Faltan credenciales de Google Wallet Service Account.",
+          reason: "Google Wallet aún no está habilitado.",
         };
   }
 
@@ -70,8 +70,7 @@ export function getChannelProviderReadiness(
     : {
         channel,
         configured: false,
-        reason:
-          "Certificados de firma de Apple Wallet (.p12 / WWDR) aún no configurados.",
+        reason: "Apple Wallet aún no está habilitado.",
       };
 }
 

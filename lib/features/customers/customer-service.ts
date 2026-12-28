@@ -192,7 +192,7 @@ export async function resendCustomerCardLink(params: {
       code: "CONFIGURATION_ERROR",
       status: 503,
       message:
-        "Resend no está configurado en el servidor. Configura RESEND_API_KEY para enviar correos reales.",
+        "El envío de correo aún no está disponible. Revisa la configuración de correo e intenta de nuevo.",
       correlationId,
     });
   }
