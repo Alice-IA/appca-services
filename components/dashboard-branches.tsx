@@ -1,8 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { Check, Copy, Link2, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BranchLocationMap } from "@/components/branch-location-map";
 import { apiRequest } from "@/lib/api/dashboard-client";
+import { copyTextToClipboard } from "@/lib/clipboard";
+import { buildBranchScanUrl } from "@/lib/config/public-urls";
 
 export interface BranchItem {
   id: string;
@@ -16,6 +19,13 @@ export interface BranchItem {
   /** Pin position in percentage on the interactive map preview (legacy fallback) */
   pinX: number;
   pinY: number;
+}
+
+export function isOperationalBranch(
+  branch: Pick<BranchItem, "id" | "status"> | null | undefined
+): boolean {
+  if (!branch) return false;
+  return Boolean(branch.id?.trim()) && (branch.status ?? "ACTIVE") === "ACTIVE";
 }
 
 const INPUT_CLASS =
@@ -63,6 +73,68 @@ export function DashboardBranches({
   const [loyaltyMaxBranches, setLoyaltyMaxBranches] = useState<number>(1);
   const [togglingLoyalty, setTogglingLoyalty] = useState(false);
   const [assignmentError, setAssignmentError] = useState<string | null>(null);
+  const [copiedScan, setCopiedScan] = useState<{
+    branchId: string;
+    branchName: string;
+    scope: "list" | "detail";
+  } | null>(null);
+  const [manualCopyScan, setManualCopyScan] = useState<{
+    branchId: string;
+    branchName: string;
+    url: string;
+    scope: "list" | "detail";
+  } | null>(null);
+  const copyResetTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyResetTimerRef.current !== null) {
+        window.clearTimeout(copyResetTimerRef.current);
+      }
+    };
+  }, []);
+
+  const focusManualCopyInput = useCallback((node: HTMLInputElement | null) => {
+    if (!node) return;
+    node.focus();
+    node.select();
+  }, []);
+
+  const handleCopyScanLink = async (
+    branch: BranchItem,
+    scope: "list" | "detail"
+  ) => {
+    if (!isOperationalBranch(branch)) return;
+    const scanUrl = buildBranchScanUrl(branch.id);
+    const result = await copyTextToClipboard(scanUrl);
+
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
+
+    if (result.copied) {
+      setManualCopyScan(null);
+      setCopiedScan({ branchId: branch.id, branchName: branch.name, scope });
+      copyResetTimerRef.current = window.setTimeout(() => {
+        setCopiedScan((prev) =>
+          prev && prev.branchId === branch.id && prev.scope === scope
+            ? null
+            : prev
+        );
+        copyResetTimerRef.current = null;
+      }, 2400);
+      return;
+    }
+
+    setCopiedScan(null);
+    setManualCopyScan({
+      branchId: branch.id,
+      branchName: branch.name,
+      url: scanUrl,
+      scope,
+    });
+  };
 
   const loadLoyaltyAssignments = useCallback(
     async (signal?: AbortSignal) => {
@@ -378,39 +450,120 @@ export function DashboardBranches({
                   employees: 0,
                   programs: 0,
                 };
+                const operational = isOperationalBranch(branch);
+                const isCopiedInList =
+                  copiedScan?.branchId === branch.id &&
+                  copiedScan.scope === "list";
+                const isManualInList =
+                  manualCopyScan?.branchId === branch.id &&
+                  manualCopyScan.scope === "list";
+
                 return (
-                  <button
+                  <div
                     key={branch.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedId(branch.id);
-                      setSavedNotice(null);
-                    }}
-                    className={`w-full cursor-pointer rounded-xl border p-3.5 text-left transition-all duration-150 ${
+                    className={`rounded-xl border transition-all duration-150 ${
                       isSelected
                         ? "border-[#d94f26]/35 bg-[#fef2ed]/85 shadow-2xs"
                         : "border-transparent bg-transparent hover:bg-[#fbf4f6]"
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="truncate text-[13.5px] font-semibold text-[#17171d]">
-                        {branch.name}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedId(branch.id);
+                        setSavedNotice(null);
+                      }}
+                      className="w-full cursor-pointer p-3.5 text-left"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="truncate text-[13.5px] font-semibold text-[#17171d]">
+                          {branch.name}
+                        </p>
+                        <span
+                          title={operational ? "Activa" : "Inactiva"}
+                          className={`h-2 w-2 shrink-0 rounded-full ${
+                            branch.status === "INACTIVE"
+                              ? "bg-[#d94f26]"
+                              : "bg-emerald-500"
+                          }`}
+                        />
+                      </div>
+                      <p className="mt-0.5 line-clamp-2 text-[12px] leading-snug text-[#17171d]/60">
+                        {branch.address}
                       </p>
-                      <span
-                        className={`h-2 w-2 shrink-0 rounded-full ${
-                          branch.status === "INACTIVE"
-                            ? "bg-[#d94f26]"
-                            : "bg-emerald-500"
-                        }`}
-                      />
-                    </div>
-                    <p className="mt-0.5 line-clamp-2 text-[12px] leading-snug text-[#17171d]/60">
-                      {branch.address}
-                    </p>
-                    <p className="mt-2 font-mono text-[10.5px] text-[#17171d]/45">
-                      {counts.programs} tarjetas · {counts.employees} operadores
-                    </p>
-                  </button>
+                      <p className="mt-2 font-mono text-[10.5px] text-[#17171d]/45">
+                        {counts.programs} tarjetas · {counts.employees} operadores
+                      </p>
+                    </button>
+
+                    {operational && (
+                      <div className="border-t border-[#18181f]/6 px-3.5 pb-3 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyScanLink(branch, "list")}
+                          aria-label={`Copiar enlace de Scan de ${branch.name}`}
+                          className={`inline-flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11.5px] font-medium transition-colors ${
+                            isCopiedInList
+                              ? "border-emerald-600/30 bg-emerald-50 text-emerald-800"
+                              : "border-[#18181f]/12 bg-white text-[#17171d]/80 hover:border-[#d94f26]/45 hover:text-[#c84b28]"
+                          }`}
+                        >
+                          {isCopiedInList ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                              <span>Enlace copiado</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                              <span>Copiar enlace de Scan</span>
+                            </>
+                          )}
+                        </button>
+
+                        {isCopiedInList && (
+                          <p
+                            role="status"
+                            aria-live="polite"
+                            className="mt-1.5 text-center text-[11px] font-medium text-emerald-800"
+                          >
+                            Enlace de Scan copiado al portapapeles.
+                          </p>
+                        )}
+
+                        {isManualInList && (
+                          <div
+                            role="alert"
+                            className="mt-2 rounded-lg border border-amber-500/35 bg-amber-50 p-2.5 text-[11.5px] text-amber-950"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="font-medium leading-snug">
+                                No se pudo copiar automáticamente. Copia el enlace manualmente:
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => setManualCopyScan(null)}
+                                aria-label="Cerrar copia manual"
+                                className="cursor-pointer rounded p-0.5 text-amber-900/70 hover:text-amber-950"
+                              >
+                                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                              </button>
+                            </div>
+                            <input
+                              ref={focusManualCopyInput}
+                              type="text"
+                              readOnly
+                              value={manualCopyScan.url}
+                              aria-label={`Enlace manual de Scan para ${branch.name}`}
+                              onFocus={(e) => e.currentTarget.select()}
+                              onClick={(e) => e.currentTarget.select()}
+                              className="mt-1.5 w-full rounded-md border border-amber-600/30 bg-white px-2 py-1 font-mono text-[11px] text-[#17171d] select-all focus:border-[#d94f26] focus:outline-none"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 );
               })}
             </div>
@@ -488,6 +641,110 @@ export function DashboardBranches({
                         : "Habilitar en Loyalty"}
                   </button>
                 </div>
+              )}
+
+              {selectedSource && (
+                isOperationalBranch(selectedSource) ? (
+                  <div className="space-y-3 rounded-xl border border-[#18181f]/10 bg-[#fcf9fa] px-4 py-3.5">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <p className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[#17171d]">
+                          <Link2 className="h-3.5 w-3.5 text-[#d94f26]" aria-hidden="true" />
+                          <span>Enlace de Appca Scan</span>
+                        </p>
+                        <p className="mt-0.5 text-[11.5px] leading-relaxed text-[#17171d]/55">
+                          Abre este enlace en el dispositivo de caja de esta sucursal. Solo
+                          identifica la sucursal y no cambia si la renombras; la autorización
+                          del dispositivo y el PIN del operador siguen siendo obligatorios.
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyScanLink(selectedSource, "detail")}
+                        className={`inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg px-3.5 py-2 text-[12px] font-medium transition-colors ${
+                          copiedScan?.branchId === selectedSource.id &&
+                          copiedScan.scope === "detail"
+                            ? "border border-emerald-600/30 bg-emerald-50 text-emerald-800"
+                            : "bg-[#17171d] text-white hover:bg-[#d94f26]"
+                        }`}
+                      >
+                        {copiedScan?.branchId === selectedSource.id &&
+                        copiedScan.scope === "detail" ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>¡Enlace copiado!</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Copiar enlace de Scan</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        value={buildBranchScanUrl(selectedSource.id)}
+                        aria-label={`Enlace de Scan de ${selectedSource.name}`}
+                        onFocus={(e) => e.currentTarget.select()}
+                        onClick={(e) => e.currentTarget.select()}
+                        className="w-full rounded-lg border border-[#18181f]/12 bg-white px-3 py-2 font-mono text-[11.5px] text-[#17171d]/80 select-all focus:border-[#d94f26] focus:outline-none"
+                      />
+                    </div>
+
+                    {copiedScan?.branchId === selectedSource.id &&
+                      copiedScan.scope === "detail" && (
+                        <p
+                          role="status"
+                          aria-live="polite"
+                          className="rounded-lg border border-emerald-500/25 bg-emerald-50 px-3 py-1.5 text-[12px] font-medium text-emerald-800"
+                        >
+                          Enlace de Scan copiado al portapapeles para «{selectedSource.name}».
+                        </p>
+                      )}
+
+                    {manualCopyScan?.branchId === selectedSource.id &&
+                      manualCopyScan.scope === "detail" && (
+                        <div
+                          role="alert"
+                          className="rounded-lg border border-amber-500/35 bg-amber-50 px-3 py-2.5 text-[12px] text-amber-950"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <p className="font-medium">
+                              No pudimos acceder al portapapeles. Copia este enlace manualmente:
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => setManualCopyScan(null)}
+                              aria-label="Cerrar aviso de copia manual"
+                              className="cursor-pointer rounded p-0.5 text-amber-900/70 hover:text-amber-950"
+                            >
+                              <X className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                          <input
+                            ref={focusManualCopyInput}
+                            type="text"
+                            readOnly
+                            value={manualCopyScan.url}
+                            aria-label={`Enlace manual de Scan para ${selectedSource.name}`}
+                            onFocus={(e) => e.currentTarget.select()}
+                            onClick={(e) => e.currentTarget.select()}
+                            className="mt-2 w-full rounded-md border border-amber-600/30 bg-white px-2.5 py-1.5 font-mono text-[11.5px] text-[#17171d] select-all focus:border-[#d94f26] focus:outline-none"
+                          />
+                        </div>
+                      )}
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-[#18181f]/10 bg-[#fcf9fa] px-4 py-3 text-[12px] text-[#17171d]/60">
+                    Esta sucursal está inactiva. Actívala y guarda los cambios para habilitar
+                    su enlace de Appca Scan.
+                  </div>
+                )
               )}
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

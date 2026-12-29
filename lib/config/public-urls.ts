@@ -37,6 +37,22 @@ export function getScanAppUrl(): string {
   );
 }
 
+/**
+ * Builds the unambiguous public Appca Scan URL for a branch using its immutable UUID.
+ * Identifies the branch ONLY; never includes PINs, credentials, or auth tokens.
+ */
+export function buildBranchScanUrl(
+  branchId: string,
+  scanBaseUrl?: string
+): string {
+  const baseUrl = trimTrailingSlash(scanBaseUrl) || getScanAppUrl();
+  const cleanBranchId = branchId.trim();
+  if (!cleanBranchId) {
+    throw new Error("Branch ID is required to build a Scan URL.");
+  }
+  return `${baseUrl}/branch/${encodeURIComponent(cleanBranchId)}`;
+}
+
 export function getScanApiBaseUrl(): string {
   return (
     trimTrailingSlash(process.env.NEXT_PUBLIC_DASHBOARD_API_URL) ||
