@@ -146,7 +146,7 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
           fullName: fullName.trim(),
           email: email.trim() || undefined,
           phone: phone.trim() || undefined,
-          birthDate: birthDate.trim() || null,
+          birthDate: birthDate.trim() || undefined,
           consents: {
             emailPromotional,
             walletUpdates,

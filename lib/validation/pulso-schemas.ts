@@ -108,16 +108,65 @@ export const createEmployeeSchema = z.object({
 // Customer Enrollment Schema
 // ----------------------------------------------------------------------------
 
+function isValidIsoCalendarDate(value: string): boolean {
+  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1900 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  return (
+    parsed.getUTCFullYear() === year &&
+    parsed.getUTCMonth() === month - 1 &&
+    parsed.getUTCDate() === day
+  );
+}
+
+export const optionalBirthDateSchema = z.preprocess(
+  (val) => {
+    if (val === null || val === undefined) return undefined;
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      return trimmed === "" ? undefined : trimmed;
+    }
+    return val;
+  },
+  z
+    .string({
+      error: "Ingresa una fecha de cumpleaños válida (AAAA-MM-DD).",
+    })
+    .refine(
+      isValidIsoCalendarDate,
+      "Ingresa una fecha de cumpleaños válida (AAAA-MM-DD)."
+    )
+    .optional()
+);
+
+export const optionalPhoneSchema = z.preprocess(
+  (val) => {
+    if (val === null || val === undefined) return undefined;
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      return trimmed === "" ? undefined : trimmed;
+    }
+    return val;
+  },
+  z
+    .string({ error: "Ingresa un teléfono móvil válido." })
+    .max(32, "El teléfono móvil es demasiado largo.")
+    .optional()
+);
+
 export const customerEnrollmentSchema = z
   .object({
     enrollmentSlug: slugSchema,
     fullName: z.string().trim().min(1, "Tu nombre es obligatorio.").max(120),
     email: emailOptionalSchema,
-    phone: z.string().trim().max(32).optional(),
-    birthDate: z
-      .string()
-      .regex(/^\d{4}-\d{2}-\d{2}$/, "Fecha de nacimiento inválida (YYYY-MM-DD).")
-      .optional(),
+    phone: optionalPhoneSchema,
+    birthDate: optionalBirthDateSchema,
     consents: z
       .object({
         emailPromotional: z.boolean().default(false),

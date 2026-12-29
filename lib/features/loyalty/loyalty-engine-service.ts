@@ -19,28 +19,12 @@ import {
   loyaltyScanSchema,
 } from "@/lib/validation/loyalty-schemas";
 import { computeOperationFingerprint } from "./rules-calculator";
+import {
+  filterEligibleScanRewards,
+  type ScannedCardSummary,
+} from "./scan-rewards";
 
-export interface ScannedCardSummary {
-  loyaltyAccountId: string;
-  customerId: string;
-  customerName: string;
-  programId: string;
-  programName: string;
-  programType: LoyaltyProgramType;
-  balance: number;
-  balanceVersion: number;
-  availableEntitlements: Array<{
-    id: string;
-    rewardId: string;
-    rewardName: string;
-    unlockedAt: string;
-  }>;
-  activeRewards: Array<{
-    id: string;
-    name: string;
-    requiredBalance: number;
-  }>;
-}
+export type { ScannedCardSummary };
 
 /**
  * Read-only QR card validation (Step 20.3).
@@ -145,14 +129,27 @@ export async function scanLoyaltyCard(params: {
       .order("required_balance", { ascending: true }),
   ]);
 
+  const programType = progResp.data.type as LoyaltyProgramType;
+  const balance = Number(accResp.data.balance ?? 0);
+  const activeRewards = (rewardsResp.data ?? []).map((row) => ({
+    id: String(row.id),
+    name: String(row.name),
+    requiredBalance: Number(row.required_balance),
+  }));
+  const eligibleRewards = filterEligibleScanRewards({
+    programType,
+    balance,
+    rewards: activeRewards,
+  });
+
   return {
     loyaltyAccountId: accountId,
     customerId,
     customerName: String(custResp.data?.full_name ?? "Cliente"),
     programId,
     programName: String(progResp.data.name),
-    programType: progResp.data.type as LoyaltyProgramType,
-    balance: Number(accResp.data.balance ?? 0),
+    programType,
+    balance,
     balanceVersion: Number(accResp.data.balance_version ?? 0),
     availableEntitlements: (entitlementsResp.data ?? []).map((row) => ({
       id: String(row.id),
@@ -162,11 +159,8 @@ export async function scanLoyaltyCard(params: {
       ),
       unlockedAt: String(row.unlocked_at),
     })),
-    activeRewards: (rewardsResp.data ?? []).map((row) => ({
-      id: String(row.id),
-      name: String(row.name),
-      requiredBalance: Number(row.required_balance),
-    })),
+    activeRewards,
+    eligibleRewards,
   };
 }
 

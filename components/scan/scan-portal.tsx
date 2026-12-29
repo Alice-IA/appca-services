@@ -20,6 +20,11 @@ import {
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { AppcaWordmark } from "@/components/appca-wordmark";
 import { getScanApiBaseUrl } from "@/lib/config/public-urls";
+import {
+  resolveScanCardRedeemables,
+  type ScanEntitlementItem,
+  type ScanRewardItem,
+} from "@/lib/features/loyalty/scan-rewards";
 import { createInsForgePublicClient } from "@/lib/insforge/browser-client";
 import type { PulsoResult } from "@/lib/insforge/errors";
 import type { LoyaltyProgramType } from "@/lib/types/domain";
@@ -44,7 +49,8 @@ interface ActiveShiftSession {
 }
 
 interface ScanCardResult {
-  accountId: string;
+  loyaltyAccountId?: string;
+  accountId?: string;
   customerId: string;
   customerName: string;
   programId: string;
@@ -52,17 +58,10 @@ interface ScanCardResult {
   programType: LoyaltyProgramType;
   balance: number;
   balanceVersion: number;
-  status: string;
-  availableEntitlements: Array<{
-    id: string;
-    rewardName: string;
-    unlockedAt: string;
-  }>;
-  eligibleRewards: Array<{
-    id: string;
-    name: string;
-    requiredBalance: number;
-  }>;
+  status?: string;
+  availableEntitlements?: ScanEntitlementItem[];
+  activeRewards?: ScanRewardItem[];
+  eligibleRewards?: ScanRewardItem[];
 }
 
 interface ScanCouponResult {
@@ -1076,50 +1075,59 @@ export function ScanPortal({ branchSlug }: { branchSlug: string }) {
                     </form>
 
                     {/* Redeem Available Rewards / Cashback */}
-                    {(scannedCard.availableEntitlements.length > 0 ||
-                      scannedCard.eligibleRewards.length > 0 ||
-                      (scannedCard.programType === "CASHBACK" &&
-                        scannedCard.balance > 0)) && (
-                      <div className="space-y-2.5 border-t border-[#18181f]/8 pt-4">
-                        <p className="flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase tracking-[0.1em] text-[#17171d]/60">
-                          <Gift className="h-3.5 w-3.5 text-[#d94f26]" />
-                          <span>Canjear recompensa</span>
-                        </p>
+                    {(() => {
+                      const { availableEntitlements, eligibleRewards } =
+                        resolveScanCardRedeemables(scannedCard);
+                      const showCashbackRedeem =
+                        scannedCard.programType === "CASHBACK" &&
+                        scannedCard.balance > 0;
+                      if (
+                        availableEntitlements.length === 0 &&
+                        eligibleRewards.length === 0 &&
+                        !showCashbackRedeem
+                      ) {
+                        return null;
+                      }
+                      return (
+                        <div className="space-y-2.5 border-t border-[#18181f]/8 pt-4">
+                          <p className="flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase tracking-[0.1em] text-[#17171d]/60">
+                            <Gift className="h-3.5 w-3.5 text-[#d94f26]" />
+                            <span>Canjear recompensa</span>
+                          </p>
 
-                        {scannedCard.availableEntitlements.map((ent) => (
-                          <button
-                            key={ent.id}
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void handleRedeem({ entitlementId: ent.id })}
-                            className="flex w-full cursor-pointer items-center justify-between rounded-xl border border-emerald-500/35 bg-emerald-50 px-4 py-3 text-left text-[14px] font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
-                          >
-                            <span>{ent.rewardName}</span>
-                            <span className="rounded-lg bg-emerald-700 px-2.5 py-1 text-[12px] text-white">
-                              Canjear
-                            </span>
-                          </button>
-                        ))}
+                          {availableEntitlements.map((ent) => (
+                            <button
+                              key={ent.id}
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleRedeem({ entitlementId: ent.id })}
+                              className="flex w-full cursor-pointer items-center justify-between rounded-xl border border-emerald-500/35 bg-emerald-50 px-4 py-3 text-left text-[14px] font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-50"
+                            >
+                              <span>{ent.rewardName}</span>
+                              <span className="rounded-lg bg-emerald-700 px-2.5 py-1 text-[12px] text-white">
+                                Canjear
+                              </span>
+                            </button>
+                          ))}
 
-                        {scannedCard.eligibleRewards.map((rew) => (
-                          <button
-                            key={rew.id}
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void handleRedeem({ rewardId: rew.id })}
-                            className="flex w-full cursor-pointer items-center justify-between rounded-xl border border-[#18181f]/12 bg-[#fcf9fa] px-4 py-3 text-left text-[14px] font-semibold text-[#17171d] hover:border-[#d94f26] disabled:opacity-50"
-                          >
-                            <span>
-                              {rew.name} ({rew.requiredBalance})
-                            </span>
-                            <span className="rounded-lg bg-[#17171d] px-2.5 py-1 text-[12px] text-white">
-                              Canjear
-                            </span>
-                          </button>
-                        ))}
+                          {eligibleRewards.map((rew) => (
+                            <button
+                              key={rew.id}
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleRedeem({ rewardId: rew.id })}
+                              className="flex w-full cursor-pointer items-center justify-between rounded-xl border border-[#18181f]/12 bg-[#fcf9fa] px-4 py-3 text-left text-[14px] font-semibold text-[#17171d] hover:border-[#d94f26] disabled:opacity-50"
+                            >
+                              <span>
+                                {rew.name} ({rew.requiredBalance})
+                              </span>
+                              <span className="rounded-lg bg-[#17171d] px-2.5 py-1 text-[12px] text-white">
+                                Canjear
+                              </span>
+                            </button>
+                          ))}
 
-                        {scannedCard.programType === "CASHBACK" &&
-                          scannedCard.balance > 0 && (
+                          {showCashbackRedeem && (
                             <div className="flex gap-2">
                               <input
                                 type="number"
@@ -1148,8 +1156,9 @@ export function ScanPortal({ branchSlug }: { branchSlug: string }) {
                               </button>
                             </div>
                           )}
-                      </div>
-                    )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 )}
 

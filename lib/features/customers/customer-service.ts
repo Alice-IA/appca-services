@@ -16,6 +16,8 @@ import { requireBusinessRole } from "@/lib/security/tenant-auth";
 import {
   emailOptionalSchema,
   normalizePhoneToE164,
+  optionalBirthDateSchema,
+  optionalPhoneSchema,
   uuidSchema,
 } from "@/lib/validation/pulso-schemas";
 import { z } from "zod";
@@ -25,12 +27,8 @@ export const createManualCustomerSchema = z
     businessId: uuidSchema,
     fullName: z.string().trim().min(1, "El nombre es obligatorio.").max(120),
     email: emailOptionalSchema,
-    phone: z.string().trim().max(32).optional(),
-    birthDate: z
-      .string()
-      .regex(/^\d{4}-\d{2}-\d{2}$/)
-      .nullable()
-      .optional(),
+    phone: optionalPhoneSchema,
+    birthDate: optionalBirthDateSchema,
   })
   .refine((d) => Boolean(d.email || normalizePhoneToE164(d.phone)), {
     message: "Ingresa un correo electrónico válido o un teléfono móvil válido.",

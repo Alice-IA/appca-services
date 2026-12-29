@@ -22,7 +22,10 @@ import {
 } from "@/lib/api/dashboard-client";
 import type { BranchItem } from "@/components/dashboard-branches";
 import type { ValidatedCouponSummary } from "@/lib/features/coupons/coupon-engine-service";
-import type { ScannedCardSummary } from "@/lib/features/loyalty/loyalty-engine-service";
+import {
+  resolveScanCardRedeemables,
+  type ScannedCardSummary,
+} from "@/lib/features/loyalty/scan-rewards";
 import { useOperationsRealtime } from "@/lib/hooks/use-operations-realtime";
 import type { MembershipRole } from "@/lib/types/domain";
 
@@ -873,31 +876,59 @@ export function DashboardScanner({
               </button>
 
               {/* Available redemptions */}
-              {scanned.availableEntitlements.length > 0 && (
-                <div className="border-t border-[#18181f]/8 pt-3 space-y-2">
-                  <p className="text-[11.5px] font-semibold uppercase tracking-[0.08em] text-[#17171d]/55">
-                    Premios listos para canje
-                  </p>
-                  {scanned.availableEntitlements.map((ent) => (
-                    <div
-                      key={ent.id}
-                      className="flex items-center justify-between gap-2 rounded-lg bg-[#fbf4f6] px-3 py-2 text-[12.5px]"
-                    >
-                      <span className="font-medium text-[#17171d]">
-                        {ent.rewardName}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleRedeem({ entitlementId: ent.id })}
-                        className="cursor-pointer rounded-md bg-[#17171d] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[#d94f26]"
+              {(() => {
+                const { availableEntitlements, eligibleRewards } =
+                  resolveScanCardRedeemables(scanned);
+                if (
+                  availableEntitlements.length === 0 &&
+                  eligibleRewards.length === 0
+                ) {
+                  return null;
+                }
+                return (
+                  <div className="border-t border-[#18181f]/8 pt-3 space-y-2">
+                    <p className="text-[11.5px] font-semibold uppercase tracking-[0.08em] text-[#17171d]/55">
+                      Premios listos para canje
+                    </p>
+                    {availableEntitlements.map((ent) => (
+                      <div
+                        key={ent.id}
+                        className="flex items-center justify-between gap-2 rounded-lg bg-[#fbf4f6] px-3 py-2 text-[12.5px]"
                       >
-                        Canjear
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
+                        <span className="font-medium text-[#17171d]">
+                          {ent.rewardName}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleRedeem({ entitlementId: ent.id })}
+                          className="cursor-pointer rounded-md bg-[#17171d] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[#d94f26]"
+                        >
+                          Canjear
+                        </button>
+                      </div>
+                    ))}
+                    {eligibleRewards.map((rew) => (
+                      <div
+                        key={rew.id}
+                        className="flex items-center justify-between gap-2 rounded-lg bg-[#fbf4f6] px-3 py-2 text-[12.5px]"
+                      >
+                        <span className="font-medium text-[#17171d]">
+                          {rew.name} ({rew.requiredBalance} pts)
+                        </span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleRedeem({ rewardId: rew.id })}
+                          className="cursor-pointer rounded-md bg-[#17171d] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[#d94f26]"
+                        >
+                          Canjear
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
 
               {scanned.programType === "CASHBACK" && scanned.balance > 0 && (
                 <div className="flex gap-2 border-t border-[#18181f]/8 pt-3">
