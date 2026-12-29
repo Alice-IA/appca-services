@@ -3,8 +3,48 @@ import { sha256Hex } from "@/lib/security/pin";
 import type {
   LedgerUnitType,
   LoyaltyProgramRules,
+  LoyaltyProgramType,
   RoundingStrategy,
 } from "@/lib/types/domain";
+
+/**
+ * Resolves the published welcome bonus configured in `loyalty_program_versions.rules`.
+ * Returns 0 when no welcome bonus rule is configured or when the rule is 0.
+ * Never hardcodes a fallback bonus amount.
+ */
+export function resolvePublishedWelcomeBonus(
+  programType: LoyaltyProgramType,
+  rules: Record<string, unknown> | null | undefined
+): number {
+  if (!rules || typeof rules !== "object") return 0;
+
+  if (programType === "POINTS") {
+    const raw =
+      rules.welcomePoints !== undefined
+        ? rules.welcomePoints
+        : rules.pointsOnDownload;
+    const numeric = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+    return Math.min(1_000_000, Math.floor(numeric));
+  }
+
+  if (programType === "VISITS") {
+    const raw =
+      rules.welcomeStamps !== undefined
+        ? rules.welcomeStamps
+        : rules.stampsOnDownload;
+    const numeric = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+    const stampsRequiredRaw = Number(rules.stampsRequired ?? 0);
+    const maxAllowed =
+      Number.isFinite(stampsRequiredRaw) && stampsRequiredRaw > 1
+        ? Math.floor(stampsRequiredRaw) - 1
+        : 49;
+    return Math.min(maxAllowed, Math.floor(numeric));
+  }
+
+  return 0;
+}
 
 /**
  * Deterministic integer division rounding matching `public.pulso_apply_rounding` in PostgreSQL.

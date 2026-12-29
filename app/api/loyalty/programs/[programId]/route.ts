@@ -18,6 +18,7 @@ import {
   loyaltyProgramRulesSchema,
   uuidSchema,
 } from "@/lib/validation/pulso-schemas";
+import { rewardInputSchema } from "@/lib/validation/loyalty-schemas";
 
 const patchProgramBodySchema = z.object({
   businessId: uuidSchema,
@@ -26,6 +27,7 @@ const patchProgramBodySchema = z.object({
   status: z.enum(["DRAFT", "ACTIVE", "PAUSED", "ARCHIVED"]).optional(),
   rules: loyaltyProgramRulesSchema.optional(),
   branchIds: z.array(uuidSchema).min(1).optional(),
+  rewards: z.array(rewardInputSchema).optional(),
   design: z
     .object({
       backgroundColor: z.string().regex(/^#[0-9A-Fa-f]{6}$/),
@@ -75,7 +77,8 @@ export async function PATCH(
       body.name !== undefined ||
       body.description !== undefined ||
       body.design !== undefined ||
-      body.branchIds !== undefined
+      body.branchIds !== undefined ||
+      (body.rewards !== undefined && body.rewards.length > 0)
     ) {
       updatedProgram = await updateLoyaltyProgramDetails({
         adminClient,
@@ -86,6 +89,7 @@ export async function PATCH(
         description: body.description,
         branchIds: body.branchIds,
         design: body.design,
+        rewards: body.rewards,
         correlationId,
       });
     }

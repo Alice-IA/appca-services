@@ -139,20 +139,27 @@ export const customerEnrollmentSchema = z
 
 export const roundingStrategySchema = z.enum(["FLOOR", "ROUND_HALF_UP", "CEIL"]);
 
-export const visitsRulesSchema = z.object({
-  programType: z.literal("VISITS"),
-  stampsRequired: z.number().int().min(2).max(50),
-  stampsPerVisit: z.number().int().min(1).max(10).default(1),
-  minPurchaseMinor: z.number().int().min(0).nullable().default(null),
-  rewardName: z.string().trim().min(1).max(120),
-  cooldownMinutes: z.number().int().min(0).max(10080).default(60),
-  allowSurplusRollover: z.boolean().default(true),
-});
+export const visitsRulesSchema = z
+  .object({
+    programType: z.literal("VISITS"),
+    stampsRequired: z.number().int().min(2).max(50),
+    stampsPerVisit: z.number().int().min(1).max(10).default(1),
+    welcomeStamps: z.number().int().min(0).max(49).default(0),
+    minPurchaseMinor: z.number().int().min(0).nullable().default(null),
+    rewardName: z.string().trim().min(1).max(120),
+    cooldownMinutes: z.number().int().min(0).max(10080).default(60),
+    allowSurplusRollover: z.boolean().default(true),
+  })
+  .refine((data) => data.welcomeStamps < data.stampsRequired, {
+    message: "Los sellos de bienvenida deben ser menores a la meta de sellos.",
+    path: ["welcomeStamps"],
+  });
 
 export const pointsRulesSchema = z.object({
   programType: z.literal("POINTS"),
   pointsPerUnit: z.number().int().min(1).max(10000),
   currencyUnitMinor: z.number().int().min(100).max(10_000_000), // >= $1.00 MXN
+  welcomePoints: z.number().int().min(0).max(1_000_000).default(0),
   rounding: roundingStrategySchema.default("FLOOR"),
   minPurchaseMinor: z.number().int().min(0).nullable().default(null),
   maxPointsPerOperation: z.number().int().min(1).nullable().default(null),

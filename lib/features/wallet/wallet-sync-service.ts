@@ -22,6 +22,47 @@ import {
   type WalletSyncOutcome,
 } from "./types";
 
+function normalizeOptionalAssetUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return null;
+  return trimmed;
+}
+
+function normalizeDesignLinks(
+  raw: unknown
+): Array<{ label: string; url: string }> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ label: string; url: string }> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const label = typeof rec.label === "string" ? rec.label.trim() : "";
+    const url = typeof rec.url === "string" ? rec.url.trim() : "";
+    if (label && url && /^https?:\/\//i.test(url)) {
+      out.push({ label, url });
+    }
+  }
+  return out;
+}
+
+function normalizeDesignExtraSections(
+  raw: unknown
+): Array<{ title: string; content: string }> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<{ title: string; content: string }> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const title = typeof rec.title === "string" ? rec.title.trim() : "";
+    const content = typeof rec.content === "string" ? rec.content.trim() : "";
+    if (title && content) {
+      out.push({ title, content });
+    }
+  }
+  return out;
+}
+
 export async function loadPassRenderContext(params: {
   adminClient: InsForgeClient;
   businessId: string;
@@ -33,7 +74,7 @@ export async function loadPassRenderContext(params: {
   const { data: acc, error: accErr } = await adminClient.database
     .from("loyalty_accounts")
     .select(
-      "id, business_id, customer_id, program_id, status, balance, balance_version, businesses(name, currency, logo_url), customers(full_name), loyalty_programs(name, type, status, card_designs(background_color, foreground_color, label_color, logo_url, strip_image_url, icon_url, is_current), loyalty_program_versions(rules, effective_until))"
+      "id, business_id, customer_id, program_id, status, balance, balance_version, welcome_bonus_status, businesses(name, currency, logo_url), customers(full_name), loyalty_programs(name, type, status, card_designs(background_color, foreground_color, label_color, logo_url, strip_image_url, icon_url, design_config, is_current), loyalty_program_versions(rules, effective_until), rewards(name, description, required_balance, status))"
     )
     .eq("business_id", businessId)
     .eq("id", loyaltyAccountId)
@@ -44,6 +85,16 @@ export async function loadPassRenderContext(params: {
       accErr,
       "Cuenta de fidelización no encontrada para sincronización Wallet."
     );
+  }
+
+  // Never emit a provisional Wallet pass while a published welcome bonus is still pending.
+  if ((acc as Record<string, unknown>).welcome_bonus_status === "PENDING") {
+    throw new PulsoBackendError({
+      code: "CONFLICT",
+      status: 409,
+      message:
+        "Tu bono de bienvenida aún se está acreditando. Reintenta emitir tu tarjeta en unos segundos.",
+    });
   }
 
   const biz = acc.businesses as unknown as {
@@ -57,30 +108,78 @@ export async function loadPassRenderContext(params: {
     type?: LoyaltyProgramType;
     status?: string;
     card_designs?: Array<Record<string, unknown>>;
-    loyalty_program_versions?: Array<{ rules?: Record<string, unknown>; effective_until?: string | null }>;
+    loyalty_program_versions?: Array<{
+      rules?: Record<string, unknown>;
+      effective_until?: string | null;
+    }>;
+    rewards?: Array<{
+      name?: string;
+      description?: string | null;
+      required_balance?: number;
+      status?: string;
+    }>;
   } | null;
 
   const designs = prog?.card_designs ?? [];
   const design = designs.find((d) => d.is_current) ?? designs[0] ?? {};
+  const designConfig =
+    (design.design_config as Record<string, unknown> | null | undefined) ?? {};
   const versions = prog?.loyalty_program_versions ?? [];
   const activeVersion = versions.find((v) => v.effective_until == null) ?? versions[0];
-  const stampsRequired =
-    prog?.type === "VISITS"
-      ? Number(activeVersion?.rules?.stampsRequired ?? 5)
+  const balance = Number(acc.balance ?? 0);
+
+  const activeRewards = (prog?.rewards ?? [])
+    .filter((r) => r && r.status !== "INACTIVE" && r.status !== "ARCHIVED" && r.name)
+    .sort((a, b) => Number(a.required_balance ?? 0) - Number(b.required_balance ?? 0));
+
+  let targetValue: number | null = null;
+  let rewardName: string | null = null;
+
+  if (prog?.type === "VISITS") {
+    targetValue = Number(activeVersion?.rules?.stampsRequired ?? 5);
+    const ruleReward =
+      typeof activeVersion?.rules?.rewardName === "string"
+        ? activeVersion.rules.rewardName.trim()
+        : "";
+    rewardName = ruleReward || activeRewards[0]?.name?.trim() || null;
+  } else if (prog?.type === "POINTS") {
+    const nextReward =
+      activeRewards.find((r) => Number(r.required_balance ?? 0) > balance) ??
+      activeRewards[activeRewards.length - 1] ??
+      null;
+    if (nextReward) {
+      const reqBal = Number(nextReward.required_balance ?? 0);
+      targetValue = Number.isFinite(reqBal) && reqBal > 0 ? reqBal : null;
+      rewardName = nextReward.name?.trim() || null;
+    }
+  }
+
+  const configuredBusinessName =
+    typeof designConfig.businessName === "string" && designConfig.businessName.trim()
+      ? designConfig.businessName.trim()
+      : null;
+  const designLogoUrl = normalizeOptionalAssetUrl(design.logo_url);
+  const businessLogoUrl = normalizeOptionalAssetUrl(biz?.logo_url);
+  const designIconUrl = normalizeOptionalAssetUrl(design.icon_url);
+  const designStripImageUrl = normalizeOptionalAssetUrl(design.strip_image_url);
+  const designTerms =
+    typeof designConfig.terms === "string" && designConfig.terms.trim()
+      ? designConfig.terms.trim()
       : null;
 
   return {
     businessId,
-    businessName: biz?.name ?? "Appca",
+    businessName: configuredBusinessName ?? biz?.name ?? "Appca",
     programId: String(acc.program_id),
     programName: prog?.name ?? "Programa de lealtad",
     programType: prog?.type ?? "VISITS",
     loyaltyAccountId: String(acc.id),
     customerId: String(acc.customer_id),
     customerName: cust?.full_name ?? "Cliente",
-    balance: Number(acc.balance ?? 0),
+    balance,
     balanceVersion: Number(acc.balance_version ?? 0),
-    targetValue: stampsRequired,
+    targetValue,
+    rewardName,
     currency: biz?.currency ?? "MXN",
     qrCardToken: params.qrCardToken ?? `pulso-account-${String(acc.id)}`,
     serialNumber: `PULSO-${String(acc.id).slice(0, 12).toUpperCase()}`,
@@ -88,9 +187,12 @@ export async function loadPassRenderContext(params: {
       backgroundColor: String(design.background_color ?? "#D94F26"),
       foregroundColor: String(design.foreground_color ?? "#FFFFFF"),
       labelColor: String(design.label_color ?? "#FFE7DC"),
-      logoUrl: (design.logo_url as string | null) ?? biz?.logo_url ?? null,
-      stripImageUrl: (design.strip_image_url as string | null) ?? null,
-      iconUrl: (design.icon_url as string | null) ?? null,
+      logoUrl: designLogoUrl ?? businessLogoUrl ?? null,
+      stripImageUrl: designStripImageUrl,
+      iconUrl: designIconUrl,
+      terms: designTerms,
+      links: normalizeDesignLinks(designConfig.links),
+      extraSections: normalizeDesignExtraSections(designConfig.extraSections),
     },
     active: acc.status === "ACTIVE" && prog?.status === "ACTIVE",
   };
@@ -391,6 +493,7 @@ export async function issueAppleWalletPass(params: {
   loyaltyAccountId: string;
   qrCardToken: string;
   env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
   correlationId?: string;
 }): Promise<{
   pkpassBuffer: Buffer;
@@ -450,6 +553,7 @@ export async function issueAppleWalletPass(params: {
         context: ctx,
         authenticationToken: authToken,
         env: params.env,
+        fetchImpl: params.fetchImpl,
         correlationId: params.correlationId,
       });
 
@@ -557,6 +661,7 @@ export async function buildLatestAppleWalletPass(params: {
   loyaltyAccountId: string;
   authenticationToken: string;
   env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
   correlationId?: string;
 }): Promise<{
   pkpassBuffer: Buffer;
@@ -598,6 +703,7 @@ export async function buildLatestAppleWalletPass(params: {
     context: ctx,
     authenticationToken: params.authenticationToken,
     env: params.env,
+    fetchImpl: params.fetchImpl,
     correlationId: params.correlationId,
   });
 

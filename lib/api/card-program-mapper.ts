@@ -37,10 +37,16 @@ export function buildCreateProgramPayloadFromDraft(params: {
 
   let rules: LoyaltyProgramRules;
   if (programType === "VISITS") {
+    const stampsRequired = Math.max(2, Math.min(50, Math.round(draft.stampCount || 8)));
+    const welcomeStamps = Math.max(
+      0,
+      Math.min(stampsRequired - 1, Math.round(draft.stampsOnDownload || 0))
+    );
     rules = {
       programType: "VISITS",
-      stampsRequired: Math.max(2, Math.min(50, Math.round(draft.stampCount || 8))),
+      stampsRequired,
       stampsPerVisit: 1,
+      welcomeStamps,
       minPurchaseMinor: null,
       rewardName: draft.stampReward?.trim() || "Recompensa por visitas",
       cooldownMinutes: draft.limitOneVisitPerDay ? 1440 : 60,
@@ -48,10 +54,12 @@ export function buildCreateProgramPayloadFromDraft(params: {
     };
   } else if (programType === "POINTS") {
     const unitMxn = Math.max(1, Number(draft.spendPerPoint || 10));
+    const welcomePoints = Math.max(0, Math.round(draft.pointsOnDownload || 0));
     rules = {
       programType: "POINTS",
       pointsPerUnit: Math.max(1, Math.round(draft.pointsPerUnit || 1)),
       currencyUnitMinor: Math.round(unitMxn * 100),
+      welcomePoints,
       rounding: "FLOOR",
       minPurchaseMinor: null,
       maxPointsPerOperation: null,
@@ -103,6 +111,8 @@ export function buildCreateProgramPayloadFromDraft(params: {
         barcodeType: draft.barcodeType,
         expiryMode: draft.expiryMode,
         expiryDate: draft.expiryDate,
+        expiryTermAmount: draft.expiryTermAmount,
+        expiryTermUnit: draft.expiryTermUnit,
         terms: draft.terms,
         links: draft.links,
         extraSections: draft.extraSections,
@@ -121,6 +131,17 @@ export function buildCreateProgramPayloadFromDraft(params: {
   };
 }
 
+function deriveAssetLabelFromUrl(url: string | null): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const segment = parsed.pathname.split("/").filter(Boolean).pop();
+    return segment ? decodeURIComponent(segment) : "Imagen guardada";
+  } catch {
+    return "Imagen guardada";
+  }
+}
+
 export function mapProgramRowToCardDraft(row: Record<string, unknown>): CardDraft {
   const kind = mapProgramTypeToCardKind(
     (row.type as LoyaltyProgramType | undefined) ?? "VISITS"
@@ -136,7 +157,9 @@ export function mapProgramRowToCardDraft(row: Record<string, unknown>): CardDraf
     : [];
   const activeVersion =
     versions.find((v) => v.effective_until == null) ?? versions[0] ?? {};
-  const rules = (activeVersion.rules as Partial<LoyaltyProgramRules> | undefined) ?? {};
+  const rawRules =
+    (activeVersion.rules as Record<string, unknown> | undefined) ?? {};
+  const rules = rawRules as Partial<LoyaltyProgramRules>;
   const designConfig =
     (design.design_config as Record<string, unknown> | undefined) ?? {};
   const branchLinks = Array.isArray(row.loyalty_program_branches)
@@ -144,6 +167,38 @@ export function mapProgramRowToCardDraft(row: Record<string, unknown>): CardDraf
         .map((b) => b.branch_id)
         .filter((id): id is string => typeof id === "string")
     : undefined;
+  const activeRewards = Array.isArray(row.rewards)
+    ? (row.rewards as Array<Record<string, unknown>>)
+        .filter((r) => r.status !== "ARCHIVED" && r.status !== "INACTIVE")
+        .sort(
+          (a, b) =>
+            Number(a.required_balance ?? 0) - Number(b.required_balance ?? 0)
+        )
+    : [];
+  const primaryReward = activeRewards[0];
+
+  const logoHorizontal = (design.logo_url as string | null) ?? null;
+  const logoSquare = (design.icon_url as string | null) ?? null;
+  const mainImage = (design.strip_image_url as string | null) ?? null;
+
+  const parsedWelcomePoints =
+    rules.programType === "POINTS"
+      ? Math.max(
+          0,
+          Math.floor(
+            Number(rawRules.welcomePoints ?? rawRules.pointsOnDownload ?? 0) || 0
+          )
+        )
+      : base.pointsOnDownload;
+  const parsedWelcomeStamps =
+    rules.programType === "VISITS"
+      ? Math.max(
+          0,
+          Math.floor(
+            Number(rawRules.welcomeStamps ?? rawRules.stampsOnDownload ?? 0) || 0
+          )
+        )
+      : base.stampsOnDownload;
 
   return {
     ...base,
@@ -164,13 +219,46 @@ export function mapProgramRowToCardDraft(row: Record<string, unknown>): CardDraf
     primaryColor: String(design.background_color ?? base.primaryColor),
     textColor: String(design.foreground_color ?? base.textColor),
     secondaryColor: String(design.label_color ?? base.secondaryColor),
-    logoHorizontal: (design.logo_url as string | null) ?? null,
-    logoSquare: (design.icon_url as string | null) ?? null,
-    mainImage: (design.strip_image_url as string | null) ?? null,
+    logoHorizontal,
+    logoHorizontalName: deriveAssetLabelFromUrl(logoHorizontal),
+    logoSquare,
+    logoSquareName: deriveAssetLabelFromUrl(logoSquare),
+    mainImage,
+    mainImageName: deriveAssetLabelFromUrl(mainImage),
+    barcodeType:
+      designConfig.barcodeType === "barcode" ? "barcode" : base.barcodeType,
+    expiryMode:
+      designConfig.expiryMode === "fixed_date" ||
+      designConfig.expiryMode === "fixed_term" ||
+      designConfig.expiryMode === "unlimited"
+        ? designConfig.expiryMode
+        : base.expiryMode,
+    expiryDate:
+      typeof designConfig.expiryDate === "string"
+        ? designConfig.expiryDate
+        : base.expiryDate,
+    expiryTermAmount:
+      typeof designConfig.expiryTermAmount === "number" &&
+      Number.isFinite(designConfig.expiryTermAmount)
+        ? designConfig.expiryTermAmount
+        : base.expiryTermAmount,
+    expiryTermUnit:
+      designConfig.expiryTermUnit === "days" ||
+      designConfig.expiryTermUnit === "months"
+        ? designConfig.expiryTermUnit
+        : base.expiryTermUnit,
+    terms: typeof designConfig.terms === "string" ? designConfig.terms : base.terms,
+    links: Array.isArray(designConfig.links)
+      ? (designConfig.links as CardDraft["links"])
+      : base.links,
+    extraSections: Array.isArray(designConfig.extraSections)
+      ? (designConfig.extraSections as CardDraft["extraSections"])
+      : base.extraSections,
     stampCount:
       rules.programType === "VISITS"
         ? Number(rules.stampsRequired ?? base.stampCount)
         : base.stampCount,
+    stampsOnDownload: parsedWelcomeStamps,
     stampReward:
       rules.programType === "VISITS"
         ? String(rules.rewardName ?? base.stampReward)
@@ -183,6 +271,17 @@ export function mapProgramRowToCardDraft(row: Record<string, unknown>): CardDraf
       rules.programType === "POINTS"
         ? Number(rules.currencyUnitMinor ?? 1000) / 100
         : base.spendPerPoint,
+    pointsOnDownload: parsedWelcomePoints,
+    pointsGoal:
+      rules.programType === "POINTS" && primaryReward?.required_balance != null
+        ? Number(primaryReward.required_balance)
+        : base.pointsGoal,
+    pointsReward:
+      rules.programType === "POINTS" &&
+      typeof primaryReward?.name === "string" &&
+      primaryReward.name.trim().length > 0
+        ? primaryReward.name
+        : base.pointsReward,
     cashbackTiers:
       rules.programType === "CASHBACK"
         ? [

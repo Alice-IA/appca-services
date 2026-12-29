@@ -14,8 +14,9 @@ const execFileAsync = promisify(execFile);
 type EnvMap = Record<string, string | undefined>;
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const MAX_REMOTE_ASSET_BYTES = 512 * 1024;
-const REMOTE_ASSET_TIMEOUT_MS = 3_000;
+const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
+const MAX_REMOTE_ASSET_BYTES = 4 * 1024 * 1024; // 4 MB (covers Dashboard's 2 MB upload limit)
+const REMOTE_ASSET_TIMEOUT_MS = 5_000;
 const OPENSSL_TIMEOUT_MS = 15_000;
 
 const REQUIRED_APPLE_SIGNING_ENV = [
@@ -196,6 +197,21 @@ export function isValidPngBuffer(buf: Buffer): boolean {
   return buf.length > PNG_MAGIC.length && buf.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC);
 }
 
+export function isSupportedRasterImageBuffer(buf: Buffer): boolean {
+  if (isValidPngBuffer(buf)) return true;
+  if (buf.length > JPEG_MAGIC.length && buf.subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC)) {
+    return true;
+  }
+  if (
+    buf.length > 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Converts #RRGGBB hex color into Apple PassKit `rgb(r, g, b)` format.
  */
@@ -209,8 +225,12 @@ export function hexToAppleRgb(hex: string): string {
 }
 
 /**
- * Builds a spec-compliant Apple Wallet `pass.json` (storeCard style).
- * QR barcode carries ONLY the opaque 256-bit card token (no PII, no balance, no PIN).
+ * Builds a spec-compliant Apple Wallet `pass.json` (`storeCard` style).
+ * - QR barcode carries ONLY the opaque 256-bit card token (no PII, no balance, no PIN).
+ * - When a merchant strip image (`strip.png`) is bundled, places the balance in `headerFields`
+ *   and leaves `primaryFields` empty so the strip banner renders unobstructed.
+ * - When no strip image is bundled, places the balance prominently in `primaryFields`.
+ * - Displays active reward progress/details in `secondaryFields` and `backFields` when configured.
  */
 export function buildApplePassJson(params: {
   context: WalletPassRenderContext;
@@ -218,12 +238,16 @@ export function buildApplePassJson(params: {
   teamIdentifier: string;
   webServiceUrl: string;
   authenticationToken: string;
+  hasStripImage?: boolean;
+  hasHorizontalLogo?: boolean;
 }): Record<string, unknown> {
   const { context } = params;
+  const hasStripImage = Boolean(params.hasStripImage);
+  const hasHorizontalLogo = Boolean(params.hasHorizontalLogo);
 
-  let primaryField: Record<string, unknown>;
+  let balanceField: Record<string, unknown>;
   if (context.programType === "CASHBACK") {
-    primaryField = {
+    balanceField = {
       key: "balance",
       label: "CASHBACK DISPONIBLE",
       value: Number((context.balance / 100).toFixed(2)),
@@ -231,14 +255,14 @@ export function buildApplePassJson(params: {
       changeMessage: "Tu cashback actualizado es %@",
     };
   } else if (context.programType === "POINTS") {
-    primaryField = {
+    balanceField = {
       key: "balance",
       label: "PUNTOS",
       value: context.balance,
       changeMessage: "Ahora tienes %@ puntos acumulados",
     };
   } else {
-    primaryField = {
+    balanceField = {
       key: "balance",
       label: "SELLOS",
       value:
@@ -249,6 +273,120 @@ export function buildApplePassJson(params: {
     };
   }
 
+  const trimmedReward = context.rewardName?.trim() || null;
+  const secondaryFields: Array<Record<string, unknown>> = [];
+
+  if (trimmedReward) {
+    if (
+      context.programType === "POINTS" &&
+      context.targetValue &&
+      context.targetValue > 0
+    ) {
+      const remaining = Math.max(0, context.targetValue - context.balance);
+      secondaryFields.push({
+        key: "reward",
+        label: remaining > 0 ? `FALTAN ${remaining} PTS` : "RECOMPENSA LISTA",
+        value: trimmedReward,
+      });
+    } else {
+      secondaryFields.push({
+        key: "reward",
+        label: "RECOMPENSA",
+        value: trimmedReward,
+      });
+    }
+    secondaryFields.push({
+      key: "customer",
+      label: "TITULAR",
+      value: context.customerName,
+    });
+  } else {
+    secondaryFields.push(
+      {
+        key: "customer",
+        label: "TITULAR",
+        value: context.customerName,
+      },
+      {
+        key: "program",
+        label: "PROGRAMA",
+        value: context.programName,
+      }
+    );
+  }
+
+  const backFields: Array<Record<string, unknown>> = [
+    {
+      key: "program_back",
+      label: "Programa",
+      value: context.programName,
+    },
+    {
+      key: "customer_back",
+      label: "Titular",
+      value: context.customerName,
+    },
+  ];
+
+  if (trimmedReward) {
+    const targetUnit =
+      context.programType === "POINTS"
+        ? "pts"
+        : context.programType === "VISITS"
+          ? "sellos"
+          : "";
+    const targetSuffix =
+      context.targetValue && context.targetValue > 0 && targetUnit
+        ? ` (${context.targetValue} ${targetUnit})`
+        : "";
+    backFields.push({
+      key: "reward_back",
+      label: "Recompensa",
+      value: `${trimmedReward}${targetSuffix}`,
+    });
+  }
+
+  for (const [idx, section] of (context.design.extraSections ?? []).entries()) {
+    if (section.title.trim() && section.content.trim()) {
+      backFields.push({
+        key: `section_${idx + 1}`,
+        label: section.title.trim(),
+        value: section.content.trim(),
+      });
+    }
+  }
+
+  for (const [idx, link] of (context.design.links ?? []).entries()) {
+    if (link.label.trim() && link.url.trim()) {
+      backFields.push({
+        key: `link_${idx + 1}`,
+        label: link.label.trim(),
+        value: link.url.trim(),
+      });
+    }
+  }
+
+  if (context.design.terms?.trim()) {
+    backFields.push({
+      key: "terms",
+      label: "Términos y condiciones",
+      value: context.design.terms.trim(),
+    });
+  }
+
+  backFields.push({
+    key: "version",
+    label: "Versión de saldo",
+    value: `v${context.balanceVersion}`,
+  });
+
+  const storeCard: Record<string, unknown> = {
+    ...(hasStripImage ? { headerFields: [balanceField] } : {}),
+    primaryFields: hasStripImage ? [] : [balanceField],
+    secondaryFields,
+    backFields,
+  };
+
   return {
     formatVersion: 1,
     passTypeIdentifier: params.passTypeIdentifier,
@@ -256,6 +394,9 @@ export function buildApplePassJson(params: {
     teamIdentifier: params.teamIdentifier,
     organizationName: context.businessName,
     description: context.programName,
+    ...(!hasHorizontalLogo && context.businessName.trim()
+      ? { logoText: context.businessName.trim() }
+      : {}),
     webServiceURL: normalizeAppleWebServiceUrl(params.webServiceUrl),
     authenticationToken: params.authenticationToken,
     backgroundColor: hexToAppleRgb(context.design.backgroundColor),
@@ -270,28 +411,7 @@ export function buildApplePassJson(params: {
         altText: context.serialNumber,
       },
     ],
-    storeCard: {
-      primaryFields: [primaryField],
-      secondaryFields: [
-        {
-          key: "customer",
-          label: "TITULAR",
-          value: context.customerName,
-        },
-        {
-          key: "program",
-          label: "PROGRAMA",
-          value: context.programName,
-        },
-      ],
-      backFields: [
-        {
-          key: "version",
-          label: "Versión de saldo",
-          value: `v${context.balanceVersion}`,
-        },
-      ],
-    },
+    storeCard,
   };
 }
 
@@ -308,14 +428,14 @@ export function buildPassKitManifest(
   return manifest;
 }
 
-async function tryFetchRemotePng(
+async function tryFetchRemoteImage(
   url: string | null | undefined,
   fetchImpl: typeof fetch = fetch
 ): Promise<Buffer | null> {
   if (!url) return null;
   let parsed: URL;
   try {
-    parsed = new URL(url);
+    parsed = new URL(url.trim());
   } catch {
     return null;
   }
@@ -334,7 +454,7 @@ async function tryFetchRemotePng(
       return null;
     }
     const buf = Buffer.from(arrayBuf);
-    return isValidPngBuffer(buf) ? buf : null;
+    return isSupportedRasterImageBuffer(buf) ? buf : null;
   } catch {
     return null;
   } finally {
@@ -342,15 +462,98 @@ async function tryFetchRemotePng(
   }
 }
 
+type PassKitAssetSlot = "icon" | "logo" | "strip";
+
+async function renderPassKitPngPair(
+  rawBuf: Buffer,
+  slot: PassKitAssetSlot
+): Promise<{ x1: Buffer; x2: Buffer } | null> {
+  try {
+    const sharpMod = await import("sharp");
+    const sharp = sharpMod.default;
+    const transparent = { r: 0, g: 0, b: 0, alpha: 0 };
+
+    let x1: Buffer;
+    let x2: Buffer;
+
+    if (slot === "icon") {
+      // Apple PassKit icon: 29x29 (@1x) and 58x58 (@2x)
+      [x1, x2] = await Promise.all([
+        sharp(rawBuf)
+          .rotate()
+          .resize(29, 29, { fit: "contain", background: transparent })
+          .png()
+          .toBuffer(),
+        sharp(rawBuf)
+          .rotate()
+          .resize(58, 58, { fit: "contain", background: transparent })
+          .png()
+          .toBuffer(),
+      ]);
+    } else if (slot === "logo") {
+      // Apple PassKit logo: max 160x50 (@1x) and max 320x100 (@2x), aspect ratio preserved
+      [x1, x2] = await Promise.all([
+        sharp(rawBuf)
+          .rotate()
+          .resize(160, 50, { fit: "inside", withoutEnlargement: true })
+          .png()
+          .toBuffer(),
+        sharp(rawBuf)
+          .rotate()
+          .resize(320, 100, { fit: "inside", withoutEnlargement: true })
+          .png()
+          .toBuffer(),
+      ]);
+    } else {
+      // Apple PassKit storeCard strip: 375x123 (@1x) and 750x246 (@2x)
+      [x1, x2] = await Promise.all([
+        sharp(rawBuf)
+          .rotate()
+          .resize(375, 123, { fit: "cover", position: "centre" })
+          .png()
+          .toBuffer(),
+        sharp(rawBuf)
+          .rotate()
+          .resize(750, 246, { fit: "cover", position: "centre" })
+          .png()
+          .toBuffer(),
+      ]);
+    }
+
+    if (isValidPngBuffer(x1) && isValidPngBuffer(x2)) {
+      return { x1, x2 };
+    }
+  } catch {
+    // Fallback below if raw buffer is already a valid PNG
+  }
+
+  if (isValidPngBuffer(rawBuf)) {
+    return { x1: rawBuf, x2: rawBuf };
+  }
+
+  return null;
+}
+
+export interface LoadedApplePassAssetsResult {
+  assets: Record<string, Buffer>;
+  hasStripImage: boolean;
+  hasHorizontalLogo: boolean;
+  hasMerchantIcon: boolean;
+  hasMerchantLogo: boolean;
+}
+
 /**
- * Loads required Apple Wallet PNG assets (`icon.png`, `icon@2x.png`, `logo.png`, `logo@2x.png`)
- * from `public/wallet/apple/`, optionally overlaying a validated remote PNG logo.
+ * Loads Apple Wallet PNG assets (`icon`, `logo`, and optional `strip`) using the merchant's
+ * published `card_designs` resources (`iconUrl`, `logoUrl`, `stripImageUrl`), converting PNG,
+ * JPEG, or WebP images to PassKit-compliant PNGs at `@1x` and `@2x` dimensions.
+ * Falls back cleanly to bundled `public/wallet/apple/` PNGs whenever a merchant image is missing
+ * or unreachable so the `.pkpass` bundle is always valid.
  */
-export async function loadApplePassAssets(params?: {
+export async function loadApplePassAssetsWithMeta(params?: {
   design?: WalletPassRenderContext["design"];
   assetsDir?: string;
   fetchImpl?: typeof fetch;
-}): Promise<Record<string, Buffer>> {
+}): Promise<LoadedApplePassAssetsResult> {
   const resolveAssetPath = (filename: string): string => {
     if (params?.assetsDir) {
       return path.join(/*turbopackIgnore: true*/ params.assetsDir, filename);
@@ -381,18 +584,84 @@ export async function loadApplePassAssets(params?: {
     }
   }
 
-  if (params?.design?.logoUrl) {
-    const remoteLogo = await tryFetchRemotePng(
-      params.design.logoUrl,
-      params.fetchImpl
-    );
-    if (remoteLogo) {
-      assets["logo.png"] = remoteLogo;
-      assets["logo@2x.png"] = remoteLogo;
+  const iconUrl = params?.design?.iconUrl?.trim() || null;
+  const logoUrl = params?.design?.logoUrl?.trim() || null;
+  const stripImageUrl = params?.design?.stripImageUrl?.trim() || null;
+
+  const uniqueUrls = Array.from(
+    new Set([iconUrl, logoUrl, stripImageUrl].filter((u): u is string => Boolean(u)))
+  );
+  const fetchedMap = new Map<string, Buffer | null>();
+  await Promise.all(
+    uniqueUrls.map(async (url) => {
+      fetchedMap.set(url, await tryFetchRemoteImage(url, params?.fetchImpl));
+    })
+  );
+
+  const iconRaw = iconUrl ? (fetchedMap.get(iconUrl) ?? null) : null;
+  const logoRaw = logoUrl ? (fetchedMap.get(logoUrl) ?? null) : null;
+  const stripRaw = stripImageUrl ? (fetchedMap.get(stripImageUrl) ?? null) : null;
+
+  // 1. Icon (`icon.png`, `icon@2x.png`): prefer merchant square icon, then merchant logo, else bundled fallback
+  let hasMerchantIcon = false;
+  const iconSource = iconRaw ?? logoRaw;
+  if (iconSource) {
+    const renderedIcon = await renderPassKitPngPair(iconSource, "icon");
+    if (renderedIcon) {
+      assets["icon.png"] = renderedIcon.x1;
+      assets["icon@2x.png"] = renderedIcon.x2;
+      hasMerchantIcon = true;
     }
   }
 
-  return assets;
+  // 2. Logo (`logo.png`, `logo@2x.png`): prefer merchant horizontal logo, then merchant square icon, else bundled fallback
+  let hasMerchantLogo = false;
+  let hasHorizontalLogo = false;
+  if (logoRaw) {
+    const renderedLogo = await renderPassKitPngPair(logoRaw, "logo");
+    if (renderedLogo) {
+      assets["logo.png"] = renderedLogo.x1;
+      assets["logo@2x.png"] = renderedLogo.x2;
+      hasMerchantLogo = true;
+      hasHorizontalLogo = true;
+    }
+  }
+  if (!hasMerchantLogo && iconRaw) {
+    const renderedLogoFromIcon = await renderPassKitPngPair(iconRaw, "logo");
+    if (renderedLogoFromIcon) {
+      assets["logo.png"] = renderedLogoFromIcon.x1;
+      assets["logo@2x.png"] = renderedLogoFromIcon.x2;
+      hasMerchantLogo = true;
+    }
+  }
+
+  // 3. Strip (`strip.png`, `strip@2x.png`): merchant main/banner image (omitted cleanly if missing or unavailable)
+  let hasStripImage = false;
+  if (stripRaw) {
+    const renderedStrip = await renderPassKitPngPair(stripRaw, "strip");
+    if (renderedStrip) {
+      assets["strip.png"] = renderedStrip.x1;
+      assets["strip@2x.png"] = renderedStrip.x2;
+      hasStripImage = true;
+    }
+  }
+
+  return {
+    assets,
+    hasStripImage,
+    hasHorizontalLogo,
+    hasMerchantIcon,
+    hasMerchantLogo,
+  };
+}
+
+export async function loadApplePassAssets(params?: {
+  design?: WalletPassRenderContext["design"];
+  assetsDir?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<Record<string, Buffer>> {
+  const loaded = await loadApplePassAssetsWithMeta(params);
+  return loaded.assets;
 }
 
 async function runOpenSsl(
@@ -557,23 +826,26 @@ export async function signAndPackageApplePass(params: {
   }
 
   try {
+    const loadedAssets = await loadApplePassAssetsWithMeta({
+      design: params.context.design,
+      assetsDir: params.assetsDir,
+      fetchImpl: params.fetchImpl,
+    });
+
     const passJson = buildApplePassJson({
       context: params.context,
       passTypeIdentifier: config.passTypeId,
       teamIdentifier: config.teamId,
       webServiceUrl: config.webServiceUrl,
       authenticationToken: authToken,
+      hasStripImage: loadedAssets.hasStripImage,
+      hasHorizontalLogo: loadedAssets.hasHorizontalLogo,
     });
 
     const passJsonBuffer = Buffer.from(JSON.stringify(passJson), "utf8");
-    const assets = await loadApplePassAssets({
-      design: params.context.design,
-      assetsDir: params.assetsDir,
-      fetchImpl: params.fetchImpl,
-    });
 
     const passFiles: Record<string, Buffer> = {
-      ...assets,
+      ...loadedAssets.assets,
       "pass.json": passJsonBuffer,
     };
 

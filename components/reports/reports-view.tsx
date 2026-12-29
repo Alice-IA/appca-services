@@ -25,7 +25,11 @@ import {
   formatAccountBalance,
   formatMinorCurrencyMxn,
 } from "@/lib/api/dashboard-client";
-import { PRESET_LABELS } from "@/lib/features/reports/period-window";
+import {
+  PRESET_LABELS,
+  buildReportsOverviewRequestPath,
+  validateCustomDateRangeInput,
+} from "@/lib/features/reports/period-window";
 import type {
   DeltaTone,
   EmployeeActivityRow,
@@ -92,6 +96,320 @@ function DeltaBadge({ delta }: { delta: RelativeDelta | null }) {
   );
 }
 
+export function KpiComparison({
+  comparisonEnabled,
+  previousLabel,
+  delta,
+  compact = false,
+}: {
+  comparisonEnabled: boolean;
+  previousLabel: string | null;
+  delta: RelativeDelta | null;
+  compact?: boolean;
+}) {
+  if (!comparisonEnabled) return null;
+
+  const hasComparablePrevious =
+    previousLabel !== null &&
+    delta !== null &&
+    !delta.noPreviousReference &&
+    delta.deltaPct !== null;
+
+  if (!hasComparablePrevious) {
+    return (
+      <div className={compact ? "flex items-center gap-1.5" : "mt-2.5 flex flex-wrap items-center gap-1.5"}>
+        <DeltaBadge
+          delta={
+            delta ?? {
+              deltaPct: null,
+              noPreviousReference: true,
+              tone: "neutral",
+            }
+          }
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={
+        compact
+          ? "flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[#17171d]/55"
+          : "mt-2.5 flex flex-wrap items-center justify-between gap-1.5"
+      }
+    >
+      <span className="text-[11px] font-medium text-[#17171d]/55">
+        Anterior:{" "}
+        <span className="font-mono font-semibold text-[#17171d]/75">
+          {previousLabel}
+        </span>
+      </span>
+      <DeltaBadge delta={delta} />
+    </div>
+  );
+}
+
+export function ReportsKpiGrid({
+  kpis,
+  comparisonEnabled,
+}: {
+  kpis: ReportsOverviewPayload["kpis"];
+  comparisonEnabled: boolean;
+}) {
+  const prev = comparisonEnabled ? kpis.previous : null;
+  const showVisitsRow =
+    kpis.current.rewardsIssued.visits > 0 || (prev?.rewardsIssued.visits ?? 0) > 0;
+  const showPointsRow =
+    kpis.current.rewardsIssued.points > 0 || (prev?.rewardsIssued.points ?? 0) > 0;
+  const showCashbackRow =
+    kpis.current.rewardsIssued.cashbackMinor > 0 ||
+    (prev?.rewardsIssued.cashbackMinor ?? 0) > 0;
+
+  return (
+    <section
+      aria-label="Indicadores principales"
+      className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-5"
+    >
+      {/* 1. Tarjetas activas */}
+      <article className="flex flex-col justify-between rounded-2xl border border-[#18181f]/8 bg-white p-4 shadow-[0_2px_10px_rgba(24,24,31,0.03)]">
+        <div className="flex items-center justify-between">
+          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#fef2ed] text-[#d94f26]">
+            <CreditCard className="h-4 w-4" />
+          </span>
+          <span
+            title="Cuentas de fidelización activas y válidas al cierre del periodo (no cuenta pases duplicados en Wallet)."
+            className="text-[#17171d]/35 hover:text-[#17171d]/70"
+          >
+            <Info className="h-3.5 w-3.5" />
+          </span>
+        </div>
+        <div className="mt-3">
+          <p className="text-[12px] font-medium text-[#17171d]/60">
+            Tarjetas activas
+          </p>
+          <p className="mt-1 text-[26px] font-semibold tracking-[-0.02em] text-[#17171d]">
+            {kpis.current.activeAccounts.toLocaleString("es-MX")}
+          </p>
+        </div>
+        <KpiComparison
+          comparisonEnabled={comparisonEnabled && prev !== null}
+          previousLabel={
+            prev !== null ? prev.activeAccounts.toLocaleString("es-MX") : null
+          }
+          delta={kpis.deltas.activeAccounts}
+        />
+      </article>
+
+      {/* 2. Clientes nuevos */}
+      <article className="flex flex-col justify-between rounded-2xl border border-[#18181f]/8 bg-white p-4 shadow-[0_2px_10px_rgba(24,24,31,0.03)]">
+        <div className="flex items-center justify-between">
+          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#fef2ed] text-[#d94f26]">
+            <UserPlus className="h-4 w-4" />
+          </span>
+          <span
+            title="Clientes únicos que se incorporaron por primera vez al programa durante el periodo."
+            className="text-[#17171d]/35 hover:text-[#17171d]/70"
+          >
+            <Info className="h-3.5 w-3.5" />
+          </span>
+        </div>
+        <div className="mt-3">
+          <p className="text-[12px] font-medium text-[#17171d]/60">
+            Clientes nuevos
+          </p>
+          <p className="mt-1 text-[26px] font-semibold tracking-[-0.02em] text-[#17171d]">
+            {kpis.current.newCustomers.toLocaleString("es-MX")}
+          </p>
+        </div>
+        <KpiComparison
+          comparisonEnabled={comparisonEnabled && prev !== null}
+          previousLabel={
+            prev !== null ? prev.newCustomers.toLocaleString("es-MX") : null
+          }
+          delta={kpis.deltas.newCustomers}
+        />
+      </article>
+
+      {/* 3. Recompensas emitidas (STRICTLY separated by unit) */}
+      <article className="flex flex-col justify-between rounded-2xl border border-[#18181f]/8 bg-white p-4 shadow-[0_2px_10px_rgba(24,24,31,0.03)]">
+        <div className="flex items-center justify-between">
+          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#fef2ed] text-[#d94f26]">
+            <Award className="h-4 w-4" />
+          </span>
+          <span
+            title="Recompensas netas emitidas separadas por unidad (sellos, puntos y cashback MXN nunca se suman entre sí)."
+            className="text-[#17171d]/35 hover:text-[#17171d]/70"
+          >
+            <Info className="h-3.5 w-3.5" />
+          </span>
+        </div>
+        <div className="mt-3">
+          <p className="text-[12px] font-medium text-[#17171d]/60">
+            Recompensas emitidas
+          </p>
+          <div className="mt-1.5 space-y-2 text-[13.5px] font-semibold text-[#17171d]">
+            {showVisitsRow && (
+              <div className="space-y-0.5">
+                <div>{kpis.current.rewardsIssued.visits} sellos</div>
+                <KpiComparison
+                  compact
+                  comparisonEnabled={comparisonEnabled && prev !== null}
+                  previousLabel={
+                    prev !== null ? `${prev.rewardsIssued.visits} sellos` : null
+                  }
+                  delta={kpis.deltas.visitsIssued}
+                />
+              </div>
+            )}
+            {showPointsRow && (
+              <div className="space-y-0.5">
+                <div>
+                  {kpis.current.rewardsIssued.points.toLocaleString("es-MX")} pts
+                </div>
+                <KpiComparison
+                  compact
+                  comparisonEnabled={comparisonEnabled && prev !== null}
+                  previousLabel={
+                    prev !== null
+                      ? `${prev.rewardsIssued.points.toLocaleString("es-MX")} pts`
+                      : null
+                  }
+                  delta={kpis.deltas.pointsIssued}
+                />
+              </div>
+            )}
+            {showCashbackRow && (
+              <div className="space-y-0.5">
+                <div>
+                  {formatMinorCurrencyMxn(kpis.current.rewardsIssued.cashbackMinor)}
+                </div>
+                <KpiComparison
+                  compact
+                  comparisonEnabled={comparisonEnabled && prev !== null}
+                  previousLabel={
+                    prev !== null
+                      ? formatMinorCurrencyMxn(prev.rewardsIssued.cashbackMinor)
+                      : null
+                  }
+                  delta={kpis.deltas.cashbackIssued}
+                />
+              </div>
+            )}
+            {!showVisitsRow && !showPointsRow && !showCashbackRow && (
+              <div>
+                <p className="text-[22px] font-semibold text-[#17171d]/40">0</p>
+                {comparisonEnabled && prev !== null && (
+                  <div className="mt-2">
+                    <DeltaBadge
+                      delta={{
+                        deltaPct: null,
+                        noPreviousReference: true,
+                        tone: "neutral",
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </article>
+
+      {/* 4. Premios canjeados */}
+      <article className="flex flex-col justify-between rounded-2xl border border-[#18181f]/8 bg-white p-4 shadow-[0_2px_10px_rgba(24,24,31,0.03)]">
+        <div className="flex items-center justify-between">
+          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#fef2ed] text-[#d94f26]">
+            <Gift className="h-4 w-4" />
+          </span>
+          <span
+            title="Operaciones de canje válidas (excluyendo reversiones). Incluye importe MXN utilizado en cashback."
+            className="text-[#17171d]/35 hover:text-[#17171d]/70"
+          >
+            <Info className="h-3.5 w-3.5" />
+          </span>
+        </div>
+        <div className="mt-3">
+          <p className="text-[12px] font-medium text-[#17171d]/60">
+            Premios canjeados
+          </p>
+          <p className="mt-1 text-[26px] font-semibold tracking-[-0.02em] text-[#17171d]">
+            {kpis.current.redemptionsCount.toLocaleString("es-MX")}
+          </p>
+          {kpis.current.cashbackRedeemedMinor > 0 && (
+            <p className="mt-0.5 font-mono text-[11px] text-[#17171d]/60">
+              Cashback usado:{" "}
+              {formatMinorCurrencyMxn(kpis.current.cashbackRedeemedMinor)}
+            </p>
+          )}
+        </div>
+        <KpiComparison
+          comparisonEnabled={comparisonEnabled && prev !== null}
+          previousLabel={
+            prev !== null ? prev.redemptionsCount.toLocaleString("es-MX") : null
+          }
+          delta={kpis.deltas.redemptionsCount}
+        />
+      </article>
+
+      {/* 5. Ticket promedio de clientes recurrentes */}
+      <article className="flex flex-col justify-between rounded-2xl border border-[#18181f]/8 bg-white p-4 shadow-[0_2px_10px_rgba(24,24,31,0.03)]">
+        <div className="flex items-center justify-between">
+          <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#fef2ed] text-[#d94f26]">
+            <Receipt className="h-4 w-4" />
+          </span>
+          <span
+            title="Importe promedio de compras válidas realizadas por clientes recurrentes. Nunca se sustituye con cero cuando faltan importes."
+            className="text-[#17171d]/35 hover:text-[#17171d]/70"
+          >
+            <Info className="h-3.5 w-3.5" />
+          </span>
+        </div>
+        <div className="mt-3">
+          <p className="text-[12px] font-medium text-[#17171d]/60">
+            Ticket promedio recurrente
+          </p>
+          {kpis.current.returningAvgTicketMinor !== null ? (
+            <>
+              <p className="mt-1 text-[24px] font-semibold tracking-[-0.02em] text-[#17171d]">
+                {formatMinorCurrencyMxn(kpis.current.returningAvgTicketMinor)}
+              </p>
+              {kpis.current.purchaseAmountCoveragePct !== null && (
+                <p className="mt-0.5 text-[11px] text-[#17171d]/55">
+                  Calculado sobre el {kpis.current.purchaseAmountCoveragePct}% de las
+                  compras registradas.
+                </p>
+              )}
+            </>
+          ) : (
+            <>
+              <p className="mt-1.5 text-[15px] font-semibold text-[#17171d]/65">
+                Datos insuficientes
+              </p>
+              <p className="mt-0.5 text-[11px] leading-snug text-[#17171d]/50">
+                Captura el importe del ticket al sellar o acreditar para
+                habilitar esta métrica.
+              </p>
+            </>
+          )}
+        </div>
+        {kpis.current.returningAvgTicketMinor !== null && (
+          <KpiComparison
+            comparisonEnabled={comparisonEnabled && prev !== null}
+            previousLabel={
+              prev?.returningAvgTicketMinor !== null &&
+              prev?.returningAvgTicketMinor !== undefined
+                ? formatMinorCurrencyMxn(prev.returningAvgTicketMinor)
+                : null
+            }
+            delta={kpis.deltas.returningAvgTicket}
+          />
+        )}
+      </article>
+    </section>
+  );
+}
+
 function InitialsAvatar({ name }: { name: string }) {
   const parts = name.trim().split(/\s+/);
   const initials = ((parts[0]?.[0] ?? "") + (parts[1]?.[0] ?? "")).toUpperCase() || "OP";
@@ -126,36 +444,48 @@ export function ReportsView({ businessId = null, embedded = false }: ReportsView
     recipients: RecoveryRecipient[];
   }>({ open: false, audienceType: "INACTIVE", recipients: [] });
 
+  const customRangeValidation =
+    preset === "CUSTOM"
+      ? validateCustomDateRangeInput(customStart, customEnd)
+      : null;
+  const isCustomRangeInvalid = customRangeValidation?.status === "invalid";
+  const displayErrorMessage =
+    customRangeValidation?.errorMessage ?? errorMessage;
+
   const fetchReport = useCallback(
     async (signal?: AbortSignal, silentStart = false) => {
-      if (preset === "CUSTOM" && (!customStart || !customEnd)) {
+      const plan = buildReportsOverviewRequestPath({
+        preset,
+        comparison,
+        businessId,
+        branchId,
+        programId,
+        customStart,
+        customEnd,
+      });
+
+      if (!plan.shouldFetch || !plan.path) {
+        setLoading(false);
         return;
       }
+
+      setErrorMessage(null);
       if (!silentStart) {
         setLoading(true);
-        setErrorMessage(null);
       }
 
       try {
-        const qs = new URLSearchParams({ preset, comparison });
-        if (businessId) qs.set("businessId", businessId);
-        if (branchId) qs.set("branchId", branchId);
-        if (programId) qs.set("programId", programId);
-        if (preset === "CUSTOM" && customStart && customEnd) {
-          qs.set("startDate", new Date(`${customStart}T00:00:00`).toISOString());
-          qs.set("endDate", new Date(`${customEnd}T23:59:59`).toISOString());
-        }
-
-        const res = await apiRequest<ReportsOverviewPayload>(
-          `/api/reports/overview?${qs.toString()}`,
-          { method: "GET", signal }
-        );
+        const res = await apiRequest<ReportsOverviewPayload>(plan.path, {
+          method: "GET",
+          signal,
+        });
         if (signal?.aborted) return;
 
         if (!res.ok) {
           setErrorMessage(res.error.message);
           return;
         }
+        setErrorMessage(null);
         setData(res.data);
       } catch (err) {
         if ((err as { name?: string })?.name === "AbortError") return;
@@ -265,8 +595,8 @@ export function ReportsView({ businessId = null, embedded = false }: ReportsView
           <button
             type="button"
             onClick={() => void fetchReport()}
-            disabled={loading}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] border border-[#18181f]/12 bg-white px-3 py-2 text-[12.5px] font-medium text-[#17171d]/75 transition-colors hover:border-[#d94f26]/45 hover:text-[#17171d] disabled:opacity-50"
+            disabled={loading || isCustomRangeInvalid}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] border border-[#18181f]/12 bg-white px-3 py-2 text-[12.5px] font-medium text-[#17171d]/75 transition-colors hover:border-[#d94f26]/45 hover:text-[#17171d] disabled:cursor-not-allowed disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             <span>Actualizar</span>
@@ -352,27 +682,43 @@ export function ReportsView({ businessId = null, embedded = false }: ReportsView
       </section>
 
       {/* Error state */}
-      {errorMessage && (
+      {displayErrorMessage && (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-red-200 bg-red-50 px-5 py-4 text-[13.5px] text-red-800"
         >
           <div className="flex items-center gap-2.5">
             <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>{errorMessage}</span>
+            <span>{displayErrorMessage}</span>
           </div>
-          <button
-            type="button"
-            onClick={() => void fetchReport()}
-            className="cursor-pointer rounded-lg border border-red-300 bg-white px-3 py-1.5 text-[12.5px] font-semibold text-red-800 hover:bg-red-100"
-          >
-            Reintentar
-          </button>
+          {!isCustomRangeInvalid && (
+            <button
+              type="button"
+              onClick={() => void fetchReport()}
+              className="cursor-pointer rounded-lg border border-red-300 bg-white px-3 py-1.5 text-[12.5px] font-semibold text-red-800 hover:bg-red-100"
+            >
+              Reintentar
+            </button>
+          )}
         </div>
       )}
 
-      {/* Loading Skeleton */}
-      {loading && !data ? (
+      {/* Non-applicable state when custom range is invalid or last fetch errored */}
+      {isCustomRangeInvalid ? (
+        <section
+          role="status"
+          aria-label="Indicadores no aplicables por rango inválido"
+          className="rounded-2xl border border-dashed border-[#18181f]/16 bg-[#fcf9fa] px-6 py-10 text-center"
+        >
+          <p className="text-[15px] font-semibold text-[#17171d]">
+            Indicadores no aplicables para este rango de fechas
+          </p>
+          <p className="mt-1.5 text-[13px] text-[#17171d]/60">
+            Ajusta la fecha de inicio y fin para consultar las cifras del periodo
+            seleccionado.
+          </p>
+        </section>
+      ) : loading && !data ? (
         <div className="space-y-5" aria-busy="true">
           <div className="h-24 animate-pulse rounded-2xl bg-[#fbf4f6]" />
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
@@ -385,7 +731,7 @@ export function ReportsView({ businessId = null, embedded = false }: ReportsView
             <div className="h-72 animate-pulse rounded-2xl bg-[#fbf4f6]" />
           </div>
         </div>
-      ) : data ? (
+      ) : data && !errorMessage ? (
         <>
           {/* Executive Summary Horizontal Card */}
           <section className="rounded-2xl border border-[#d94f26]/18 bg-[#fef8f6] px-5 py-4">
@@ -424,195 +770,10 @@ export function ReportsView({ businessId = null, embedded = false }: ReportsView
           )}
 
           {/* KPI Cards Grid (5 Core Indicators) */}
-          <section
-            aria-label="Indicadores principales"
-            className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-5"
-          >
-            {/* 1. Tarjetas activas */}
-            <article className="flex flex-col justify-between rounded-2xl border border-[#18181f]/8 bg-white p-4 shadow-[0_2px_10px_rgba(24,24,31,0.03)]">
-              <div className="flex items-center justify-between">
-                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#fef2ed] text-[#d94f26]">
-                  <CreditCard className="h-4 w-4" />
-                </span>
-                <span
-                  title="Cuentas de fidelización activas y válidas al cierre del periodo (no cuenta pases duplicados en Wallet)."
-                  className="text-[#17171d]/35 hover:text-[#17171d]/70"
-                >
-                  <Info className="h-3.5 w-3.5" />
-                </span>
-              </div>
-              <div className="mt-3">
-                <p className="text-[12px] font-medium text-[#17171d]/60">
-                  Tarjetas activas
-                </p>
-                <p className="mt-1 text-[26px] font-semibold tracking-[-0.02em] text-[#17171d]">
-                  {data.kpis.current.activeAccounts.toLocaleString("es-MX")}
-                </p>
-              </div>
-              <div className="mt-2.5">
-                <DeltaBadge delta={data.kpis.deltas.activeAccounts} />
-              </div>
-            </article>
-
-            {/* 2. Clientes nuevos */}
-            <article className="flex flex-col justify-between rounded-2xl border border-[#18181f]/8 bg-white p-4 shadow-[0_2px_10px_rgba(24,24,31,0.03)]">
-              <div className="flex items-center justify-between">
-                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#fef2ed] text-[#d94f26]">
-                  <UserPlus className="h-4 w-4" />
-                </span>
-                <span
-                  title="Clientes únicos que se incorporaron por primera vez al programa durante el periodo."
-                  className="text-[#17171d]/35 hover:text-[#17171d]/70"
-                >
-                  <Info className="h-3.5 w-3.5" />
-                </span>
-              </div>
-              <div className="mt-3">
-                <p className="text-[12px] font-medium text-[#17171d]/60">
-                  Clientes nuevos
-                </p>
-                <p className="mt-1 text-[26px] font-semibold tracking-[-0.02em] text-[#17171d]">
-                  {data.kpis.current.newCustomers.toLocaleString("es-MX")}
-                </p>
-              </div>
-              <div className="mt-2.5">
-                <DeltaBadge delta={data.kpis.deltas.newCustomers} />
-              </div>
-            </article>
-
-            {/* 3. Recompensas emitidas (STRICTLY separated by unit) */}
-            <article className="flex flex-col justify-between rounded-2xl border border-[#18181f]/8 bg-white p-4 shadow-[0_2px_10px_rgba(24,24,31,0.03)]">
-              <div className="flex items-center justify-between">
-                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#fef2ed] text-[#d94f26]">
-                  <Award className="h-4 w-4" />
-                </span>
-                <span
-                  title="Recompensas netas emitidas separadas por unidad (sellos, puntos y cashback MXN nunca se suman entre sí)."
-                  className="text-[#17171d]/35 hover:text-[#17171d]/70"
-                >
-                  <Info className="h-3.5 w-3.5" />
-                </span>
-              </div>
-              <div className="mt-3">
-                <p className="text-[12px] font-medium text-[#17171d]/60">
-                  Recompensas emitidas
-                </p>
-                <div className="mt-1.5 space-y-1 text-[13.5px] font-semibold text-[#17171d]">
-                  {data.kpis.current.rewardsIssued.visits > 0 && (
-                    <div className="flex items-center justify-between">
-                      <span>{data.kpis.current.rewardsIssued.visits} sellos</span>
-                      <DeltaBadge delta={data.kpis.deltas.visitsIssued} />
-                    </div>
-                  )}
-                  {data.kpis.current.rewardsIssued.points > 0 && (
-                    <div className="flex items-center justify-between">
-                      <span>
-                        {data.kpis.current.rewardsIssued.points.toLocaleString("es-MX")}{" "}
-                        pts
-                      </span>
-                      <DeltaBadge delta={data.kpis.deltas.pointsIssued} />
-                    </div>
-                  )}
-                  {data.kpis.current.rewardsIssued.cashbackMinor > 0 && (
-                    <div className="flex items-center justify-between">
-                      <span>
-                        {formatMinorCurrencyMxn(
-                          data.kpis.current.rewardsIssued.cashbackMinor
-                        )}
-                      </span>
-                      <DeltaBadge delta={data.kpis.deltas.cashbackIssued} />
-                    </div>
-                  )}
-                  {data.kpis.current.rewardsIssued.visits === 0 &&
-                    data.kpis.current.rewardsIssued.points === 0 &&
-                    data.kpis.current.rewardsIssued.cashbackMinor === 0 && (
-                      <p className="text-[22px] font-semibold text-[#17171d]/40">0</p>
-                    )}
-                </div>
-              </div>
-            </article>
-
-            {/* 4. Premios canjeados */}
-            <article className="flex flex-col justify-between rounded-2xl border border-[#18181f]/8 bg-white p-4 shadow-[0_2px_10px_rgba(24,24,31,0.03)]">
-              <div className="flex items-center justify-between">
-                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#fef2ed] text-[#d94f26]">
-                  <Gift className="h-4 w-4" />
-                </span>
-                <span
-                  title="Operaciones de canje válidas (excluyendo reversiones). Incluye importe MXN utilizado en cashback."
-                  className="text-[#17171d]/35 hover:text-[#17171d]/70"
-                >
-                  <Info className="h-3.5 w-3.5" />
-                </span>
-              </div>
-              <div className="mt-3">
-                <p className="text-[12px] font-medium text-[#17171d]/60">
-                  Premios canjeados
-                </p>
-                <p className="mt-1 text-[26px] font-semibold tracking-[-0.02em] text-[#17171d]">
-                  {data.kpis.current.redemptionsCount.toLocaleString("es-MX")}
-                </p>
-                {data.kpis.current.cashbackRedeemedMinor > 0 && (
-                  <p className="mt-0.5 font-mono text-[11px] text-[#17171d]/60">
-                    Cashback usado:{" "}
-                    {formatMinorCurrencyMxn(data.kpis.current.cashbackRedeemedMinor)}
-                  </p>
-                )}
-              </div>
-              <div className="mt-2.5">
-                <DeltaBadge delta={data.kpis.deltas.redemptionsCount} />
-              </div>
-            </article>
-
-            {/* 5. Ticket promedio de clientes recurrentes */}
-            <article className="flex flex-col justify-between rounded-2xl border border-[#18181f]/8 bg-white p-4 shadow-[0_2px_10px_rgba(24,24,31,0.03)]">
-              <div className="flex items-center justify-between">
-                <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#fef2ed] text-[#d94f26]">
-                  <Receipt className="h-4 w-4" />
-                </span>
-                <span
-                  title="Importe promedio de compras válidas realizadas por clientes recurrentes. Nunca se sustituye con cero cuando faltan importes."
-                  className="text-[#17171d]/35 hover:text-[#17171d]/70"
-                >
-                  <Info className="h-3.5 w-3.5" />
-                </span>
-              </div>
-              <div className="mt-3">
-                <p className="text-[12px] font-medium text-[#17171d]/60">
-                  Ticket promedio recurrente
-                </p>
-                {data.kpis.current.returningAvgTicketMinor !== null ? (
-                  <>
-                    <p className="mt-1 text-[24px] font-semibold tracking-[-0.02em] text-[#17171d]">
-                      {formatMinorCurrencyMxn(
-                        data.kpis.current.returningAvgTicketMinor
-                      )}
-                    </p>
-                    {data.kpis.current.purchaseAmountCoveragePct !== null && (
-                      <p className="mt-0.5 text-[11px] text-[#17171d]/55">
-                        Calculado sobre el{" "}
-                        {data.kpis.current.purchaseAmountCoveragePct}% de las
-                        compras registradas.
-                      </p>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <p className="mt-1.5 text-[15px] font-semibold text-[#17171d]/65">
-                      Datos insuficientes
-                    </p>
-                    <p className="mt-0.5 text-[11px] leading-snug text-[#17171d]/50">
-                      Captura el importe del ticket al sellar o acreditar para
-                      habilitar esta métrica.
-                    </p>
-                  </>
-                )}
-              </div>
-              <div className="mt-2.5">
-                <DeltaBadge delta={data.kpis.deltas.returningAvgTicket} />
-              </div>
-            </article>
-          </section>
+          <ReportsKpiGrid
+            kpis={data.kpis}
+            comparisonEnabled={data.filters.comparison === "PREVIOUS_PERIOD"}
+          />
 
           {/* Featured Retention Card + Period Highlights */}
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
@@ -663,6 +824,21 @@ export function ReportsView({ businessId = null, embedded = false }: ReportsView
                     {data.retention.current.returningCustomers} recurrentes de{" "}
                     {data.retention.current.activeCustomers} clientes activos
                   </p>
+                  {data.filters.comparison === "PREVIOUS_PERIOD" &&
+                    data.retention.previous && (
+                      <p className="mt-0.5 text-[11px] text-[#17171d]/55">
+                        {data.retention.previous.returningSharePct !== null ? (
+                          <>
+                            Anterior:{" "}
+                            <span className="font-mono font-semibold text-[#17171d]/75">
+                              {data.retention.previous.returningSharePct}%
+                            </span>
+                          </>
+                        ) : (
+                          "Sin referencia previa"
+                        )}
+                      </p>
+                    )}
                 </div>
               </div>
 

@@ -451,6 +451,11 @@ export async function updateLoyaltyProgramDetails(params: {
     iconUrl?: string | null;
     designConfig?: Record<string, unknown>;
   };
+  rewards?: Array<{
+    name: string;
+    description?: string | null;
+    requiredBalance: number;
+  }>;
   correlationId?: string;
 }): Promise<LoyaltyProgramRecord> {
   const correlationId = params.correlationId ?? createCorrelationId();
@@ -576,6 +581,58 @@ export async function updateLoyaltyProgramDetails(params: {
     }
   }
 
+  if (params.rewards && params.rewards.length > 0) {
+    const primaryReward = params.rewards[0];
+    const existingRewardResp = await params.adminClient.database
+      .from("rewards")
+      .select("id")
+      .eq("business_id", businessId)
+      .eq("program_id", programId)
+      .eq("status", "ACTIVE")
+      .order("required_balance", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+
+    if (existingRewardResp.data?.id) {
+      const rewardUpdate = await params.adminClient.database
+        .from("rewards")
+        .update({
+          name: primaryReward.name,
+          description: primaryReward.description ?? null,
+          required_balance: primaryReward.requiredBalance,
+        })
+        .eq("business_id", businessId)
+        .eq("id", existingRewardResp.data.id);
+
+      if (rewardUpdate.error) {
+        throw normalizeInsForgeError(
+          rewardUpdate.error,
+          "No se pudo actualizar la recompensa del programa.",
+          correlationId
+        );
+      }
+    } else {
+      const rewardIns = await params.adminClient.database.from("rewards").insert([
+        {
+          business_id: businessId,
+          program_id: programId,
+          name: primaryReward.name,
+          description: primaryReward.description ?? null,
+          required_balance: primaryReward.requiredBalance,
+          status: "ACTIVE",
+        },
+      ]);
+
+      if (rewardIns.error) {
+        throw normalizeInsForgeError(
+          rewardIns.error,
+          "No se pudo guardar la recompensa del programa.",
+          correlationId
+        );
+      }
+    }
+  }
+
   await params.adminClient.database.from("audit_logs").insert([
     {
       business_id: businessId,
@@ -587,6 +644,7 @@ export async function updateLoyaltyProgramDetails(params: {
       metadata: {
         updated_design: Boolean(params.design),
         updated_branches: Boolean(params.branchIds),
+        updated_rewards: Boolean(params.rewards && params.rewards.length > 0),
       },
     },
   ]);

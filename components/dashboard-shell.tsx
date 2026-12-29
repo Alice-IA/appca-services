@@ -486,6 +486,7 @@ export function DashboardShell() {
             status: nextStatus,
             rules: payload.rules,
             design: payload.design,
+            rewards: payload.rewards,
             branchIds,
           }),
         });

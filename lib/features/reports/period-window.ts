@@ -119,6 +119,122 @@ export const PRESET_LABELS: Record<ReportDatePreset, string> = {
   CUSTOM: "Rango personalizado",
 };
 
+export interface CustomDateRangeValidation {
+  status: "incomplete" | "valid" | "invalid";
+  errorMessage: string | null;
+  startIso: string | null;
+  endIso: string | null;
+}
+
+/**
+ * Validates HTML `<input type="date">` (`YYYY-MM-DD`) custom range inputs on the client
+ * BEFORE issuing any `/api/reports/overview` request.
+ * A single-day range (`start === end`) is valid (00:00:00 -> 23:59:59).
+ * Reversed or unparseable dates are rejected immediately without hitting the API.
+ */
+export function validateCustomDateRangeInput(
+  customStart: string,
+  customEnd: string
+): CustomDateRangeValidation {
+  const startTrimmed = customStart.trim();
+  const endTrimmed = customEnd.trim();
+
+  if (!startTrimmed || !endTrimmed) {
+    return {
+      status: "incomplete",
+      errorMessage: null,
+      startIso: null,
+      endIso: null,
+    };
+  }
+
+  const isoDatePattern = /^\d{4}-\d{2}-\d{2}$/;
+  if (!isoDatePattern.test(startTrimmed) || !isoDatePattern.test(endTrimmed)) {
+    return {
+      status: "invalid",
+      errorMessage:
+        "El rango personalizado es inválido (fin debe ser mayor que inicio).",
+      startIso: null,
+      endIso: null,
+    };
+  }
+
+  const startDate = new Date(`${startTrimmed}T00:00:00`);
+  const endDate = new Date(`${endTrimmed}T23:59:59`);
+
+  if (
+    Number.isNaN(startDate.getTime()) ||
+    Number.isNaN(endDate.getTime()) ||
+    endDate.getTime() <= startDate.getTime()
+  ) {
+    return {
+      status: "invalid",
+      errorMessage:
+        "El rango personalizado es inválido (fin debe ser mayor que inicio).",
+      startIso: null,
+      endIso: null,
+    };
+  }
+
+  return {
+    status: "valid",
+    errorMessage: null,
+    startIso: startDate.toISOString(),
+    endIso: endDate.toISOString(),
+  };
+}
+
+export function buildReportsOverviewRequestPath(params: {
+  preset: ReportDatePreset;
+  comparison: ReportComparisonMode;
+  businessId?: string | null;
+  branchId?: string | null;
+  programId?: string | null;
+  customStart?: string;
+  customEnd?: string;
+}): {
+  shouldFetch: boolean;
+  path: string | null;
+  validationError: string | null;
+} {
+  let startIso: string | null = null;
+  let endIso: string | null = null;
+
+  if (params.preset === "CUSTOM") {
+    const validation = validateCustomDateRangeInput(
+      params.customStart ?? "",
+      params.customEnd ?? ""
+    );
+    if (validation.status !== "valid" || !validation.startIso || !validation.endIso) {
+      return {
+        shouldFetch: false,
+        path: null,
+        validationError: validation.errorMessage,
+      };
+    }
+    startIso = validation.startIso;
+    endIso = validation.endIso;
+  }
+
+  const qs = new URLSearchParams({
+    preset: params.preset,
+    comparison: params.comparison,
+  });
+  if (params.businessId) qs.set("businessId", params.businessId);
+  if (params.branchId) qs.set("branchId", params.branchId);
+  if (params.programId) qs.set("programId", params.programId);
+  if (startIso && endIso) {
+    qs.set("startDate", startIso);
+    qs.set("endDate", endIso);
+  }
+
+  return {
+    shouldFetch: true,
+    path: `/api/reports/overview?${qs.toString()}`,
+    validationError: null,
+  };
+}
+
 /**
  * Resolves a timezone-aware half-open [startAt, endAt) UTC window and an equivalent
  * comparison period (clipping to the same elapsed interval when the current period is partial).

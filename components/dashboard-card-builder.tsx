@@ -234,6 +234,7 @@ export function DashboardCardBuilder({
       return {
         ...fresh,
         businessName: prev.businessName,
+        branchIds: prev.branchIds,
       };
     });
   };
@@ -306,7 +307,9 @@ export function DashboardCardBuilder({
 
   const toggleBranchSelection = (branchId: string) => {
     setDraft((prev) => {
-      const current = prev.branchIds ?? availableBranches.map((b) => b.id);
+      const current =
+        prev.branchIds ??
+        availableBranches.filter((b) => b.enabled !== false).map((b) => b.id);
       const exists = current.includes(branchId);
       if (exists && current.length <= 1) return prev;
       return {

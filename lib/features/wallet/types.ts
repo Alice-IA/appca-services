@@ -11,7 +11,8 @@ export interface WalletPassRenderContext {
   customerName: string;
   balance: number;
   balanceVersion: number;
-  targetValue: number | null; // e.g. stampsRequired for VISITS
+  targetValue: number | null; // stampsRequired for VISITS, required_balance for POINTS
+  rewardName?: string | null; // active reward name when configured
   currency: string;
   qrCardToken: string; // opaque 256-bit token (NEVER PII/PIN/balance)
   serialNumber: string;
@@ -23,6 +24,9 @@ export interface WalletPassRenderContext {
     logoUrl: string | null;
     stripImageUrl: string | null;
     iconUrl: string | null;
+    terms?: string | null;
+    links?: Array<{ label: string; url: string }>;
+    extraSections?: Array<{ title: string; content: string }>;
   };
   active: boolean;
 }

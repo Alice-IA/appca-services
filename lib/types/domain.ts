@@ -16,6 +16,7 @@ export type ConsentStatus = "GRANTED" | "REVOKED";
 export type LoyaltyProgramType = "POINTS" | "CASHBACK" | "VISITS";
 export type LoyaltyProgramStatus = "DRAFT" | "ACTIVE" | "PAUSED" | "ARCHIVED";
 export type LoyaltyAccountStatus = "ACTIVE" | "SUSPENDED" | "CLOSED";
+export type WelcomeBonusStatus = "NOT_APPLICABLE" | "PENDING" | "CREDITED";
 export type CardTokenStatus = "ACTIVE" | "REVOKED";
 export type RewardStatus = "ACTIVE" | "INACTIVE" | "ARCHIVED";
 export type RewardEntitlementStatus =
@@ -67,6 +68,7 @@ export interface VisitsProgramRules {
   programType: "VISITS";
   stampsRequired: number;
   stampsPerVisit: number;
+  welcomeStamps?: number;
   minPurchaseMinor: number | null;
   rewardName: string;
   cooldownMinutes: number;
@@ -77,6 +79,7 @@ export interface PointsProgramRules {
   programType: "POINTS";
   pointsPerUnit: number;
   currencyUnitMinor: number; // e.g. 1000 = $10.00 MXN
+  welcomePoints?: number;
   rounding: RoundingStrategy;
   minPurchaseMinor: number | null;
   maxPointsPerOperation: number | null;
@@ -171,6 +174,9 @@ export interface LoyaltyAccountRecord {
   lifetime_earned: number;
   lifetime_redeemed: number;
   balance_version: number;
+  welcome_bonus_status?: WelcomeBonusStatus;
+  welcome_bonus_amount?: number;
+  welcome_bonus_program_version_id?: string | null;
   enrolled_at: string;
   closed_at: string | null;
   created_at: string;
