@@ -13,7 +13,8 @@ import {
   Sparkles,
   Ticket,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useRef, useState, type FormEvent } from "react";
+import { useQrCameraScanner } from "@/components/shared/use-qr-camera-scanner";
 import {
   apiRequest,
   formatAccountBalance,
@@ -80,10 +81,6 @@ export function DashboardScanner({
   // QR scan & earn/redeem state
   const [scanTarget, setScanTarget] = useState<"card" | "coupon">("card");
   const [scanMode, setScanMode] = useState<"manual" | "camera" | "usb">("manual");
-  const [cameraActive, setCameraActive] = useState(false);
-  const [cameraHint, setCameraHint] = useState<string | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
   const tokenInputRef = useRef<HTMLInputElement | null>(null);
 
   const [cardToken, setCardToken] = useState("");
@@ -147,25 +144,6 @@ export function DashboardScanner({
     }
   };
 
-  const stopCamera = useCallback(() => {
-    if (streamRef.current) {
-      for (const track of streamRef.current.getTracks()) {
-        track.stop();
-      }
-      streamRef.current = null;
-    }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-    setCameraActive(false);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      stopCamera();
-    };
-  }, [stopCamera]);
-
   const executeScan = useCallback(
     async (rawToken: string) => {
       if (!operatorSession) return;
@@ -223,6 +201,27 @@ export function DashboardScanner({
     [operatorSession, scanTarget]
   );
 
+  const handleCameraDetected = useCallback(
+    async (token: string) => {
+      setScanMode("manual");
+      await executeScan(token);
+    },
+    [executeScan]
+  );
+
+  const {
+    videoRef,
+    cameraActive,
+    cameraStarting,
+    cameraVisible,
+    cameraMessage: cameraHint,
+    startCamera: startQrCamera,
+    stopCamera,
+    resetDuplicateGuard,
+  } = useQrCameraScanner({
+    onDetected: handleCameraDetected,
+  });
+
   const handleRedeemScannedCoupon = async () => {
     if (!operatorSession || !scannedCoupon) return;
     setErrorMessage(null);
@@ -269,86 +268,13 @@ export function DashboardScanner({
   };
 
   const startCameraScanner = async () => {
-    setCameraHint(null);
     setErrorMessage(null);
-
-    if (
-      typeof navigator === "undefined" ||
-      !navigator.mediaDevices ||
-      !navigator.mediaDevices.getUserMedia
-    ) {
-      setCameraHint(
-        "Este navegador no expone acceso a cámara. Usa un lector QR USB/Bluetooth o ingresa el código manualmente."
-      );
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "environment" },
-        audio: false,
-      });
-      streamRef.current = stream;
-      setCameraActive(true);
-
-      const attachAndDetect = () => {
-        const video = videoRef.current;
-        if (!video) return;
-        video.srcObject = stream;
-        void video.play().catch(() => {});
-
-        const DetectorCtor = (
-          window as unknown as {
-            BarcodeDetector?: new (opts: { formats: string[] }) => {
-              detect: (
-                source: HTMLVideoElement
-              ) => Promise<Array<{ rawValue?: string }>>;
-            };
-          }
-        ).BarcodeDetector;
-
-        if (!DetectorCtor) {
-          setCameraHint(
-            "Tu navegador abrió la cámara pero no incluye BarcodeDetector nativo. Puedes usar un lector QR externo o escribir el código."
-          );
-          return;
-        }
-
-        const detector = new DetectorCtor({ formats: ["qr_code"] });
-        const tick = async () => {
-          if (!streamRef.current || !videoRef.current) return;
-          if (videoRef.current.readyState >= 2) {
-            try {
-              const results = await detector.detect(videoRef.current);
-              const firstValue = results[0]?.rawValue?.trim();
-              if (firstValue && firstValue.length >= 16) {
-                stopCamera();
-                setScanMode("manual");
-                await executeScan(firstValue);
-                return;
-              }
-            } catch {
-              // continue scanning frame
-            }
-          }
-          if (streamRef.current) {
-            window.setTimeout(() => void tick(), 350);
-          }
-        };
-        window.setTimeout(() => void tick(), 400);
-      };
-
-      window.setTimeout(attachAndDetect, 60);
-    } catch {
-      setCameraHint(
-        "No se otorgó permiso de cámara o no se encontró dispositivo de video."
-      );
-      stopCamera();
-    }
+    await startQrCamera();
   };
 
   const handleCloseShift = async () => {
     stopCamera();
+    resetDuplicateGuard();
     if (operatorSession && businessId) {
       await apiRequest("/api/employees/session-revoke", {
         method: "POST",
@@ -730,16 +656,28 @@ export function DashboardScanner({
             )}
           </div>
 
-          {scanMode === "camera" && operatorSession && (
-            <div className="mt-3 space-y-2 rounded-xl border border-[#18181f]/10 bg-white p-3">
+          {operatorSession && (
+            <div
+              className={
+                scanMode === "camera" || cameraVisible
+                  ? "mt-3 space-y-2 rounded-xl border border-[#18181f]/10 bg-white p-3"
+                  : "hidden"
+              }
+            >
               <div className="relative overflow-hidden rounded-lg bg-[#17171d] aspect-video">
                 <video
                   ref={videoRef}
                   muted
                   playsInline
+                  autoPlay
                   className="h-full w-full object-cover"
                 />
-                {!cameraActive && (
+                {cameraStarting && !cameraActive && (
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/45 text-[12px] text-white/85">
+                    Iniciando cámara…
+                  </div>
+                )}
+                {!cameraActive && !cameraStarting && (
                   <div className="absolute inset-0 flex items-center justify-center text-[12px] text-white/70">
                     Cámara inactiva
                   </div>
@@ -748,7 +686,17 @@ export function DashboardScanner({
               {cameraHint && (
                 <p className="text-[12px] text-[#9a3412]">{cameraHint}</p>
               )}
-              <div className="flex justify-end">
+              <div className="flex justify-end gap-2">
+                {!cameraVisible && (
+                  <button
+                    type="button"
+                    onClick={() => void startCameraScanner()}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#d94f26] px-3 py-1.5 text-[12px] font-medium text-white hover:bg-[#c84b28]"
+                  >
+                    <Camera className="h-3.5 w-3.5" />
+                    <span>Reintentar cámara</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {

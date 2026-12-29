@@ -17,8 +17,9 @@ import {
   Ticket,
   WifiOff,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { AppcaWordmark } from "@/components/appca-wordmark";
+import { useQrCameraScanner } from "@/components/shared/use-qr-camera-scanner";
 import { getScanApiBaseUrl } from "@/lib/config/public-urls";
 import {
   resolveScanCardRedeemables,
@@ -150,10 +151,6 @@ export function ScanPortal({ branchSlug }: { branchSlug: string }) {
   // Step 3: Scanner & Loyalty / Coupon Operations
   const [mode, setMode] = useState<"card" | "coupon">("card");
   const [qrInput, setQrInput] = useState("");
-  const [cameraActive, setCameraActive] = useState(false);
-  const [cameraMessage, setCameraMessage] = useState<string | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
 
   const [scannedCard, setScannedCard] = useState<ScanCardResult | null>(null);
   const [scannedCoupon, setScannedCoupon] = useState<ScanCouponResult | null>(null);
@@ -219,19 +216,73 @@ export function ScanPortal({ branchSlug }: { branchSlug: string }) {
     return () => window.clearTimeout(timer);
   }, [branchSlug]);
 
-  const stopCamera = useCallback(() => {
-    if (streamRef.current) {
-      for (const track of streamRef.current.getTracks()) {
-        track.stop();
+  const executeScan = useCallback(
+    async (rawToken: string) => {
+      if (!shift) return;
+      const cleanToken = rawToken.trim();
+      if (cleanToken.length < 16) {
+        setErrorMsg("El código QR debe tener al menos 16 caracteres.");
+        return;
       }
-      streamRef.current = null;
-    }
-    setCameraActive(false);
-  }, []);
 
-  useEffect(() => {
-    return () => stopCamera();
-  }, [stopCamera]);
+      setBusy(true);
+      setErrorMsg(null);
+      setSuccessMsg(null);
+
+      try {
+        if (mode === "coupon") {
+          const res = await scanApiRequest<ScanCouponResult>(
+            "/api/coupons/validate",
+            {
+              method: "POST",
+              headers: { "X-Pulso-Operator-Token": shift.sessionToken },
+              body: JSON.stringify({ couponToken: cleanToken }),
+            }
+          );
+          if (!res.ok) {
+            setScannedCoupon(null);
+            setErrorMsg(res.error.message);
+            return;
+          }
+          setQrInput(cleanToken);
+          setScannedCard(null);
+          setScannedCoupon(res.data);
+          return;
+        }
+
+        const res = await scanApiRequest<ScanCardResult>("/api/loyalty/scan", {
+          method: "POST",
+          headers: { "X-Pulso-Operator-Token": shift.sessionToken },
+          body: JSON.stringify({ cardToken: cleanToken }),
+        });
+
+        if (!res.ok) {
+          setScannedCard(null);
+          setErrorMsg(res.error.message);
+          return;
+        }
+        setQrInput(cleanToken);
+        setScannedCoupon(null);
+        setScannedCard(res.data);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [mode, shift]
+  );
+
+  const {
+    videoRef,
+    cameraActive,
+    cameraStarting,
+    cameraVisible,
+    cameraMessage,
+    startCamera: startQrCamera,
+    stopCamera,
+    resetDuplicateGuard,
+  } = useQrCameraScanner({
+    onDetected: executeScan,
+  });
 
   const handleAuthorizeDevice = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -330,6 +381,7 @@ export function ScanPortal({ branchSlug }: { branchSlug: string }) {
 
   const handleCloseShift = async () => {
     stopCamera();
+    resetDuplicateGuard();
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -360,131 +412,9 @@ export function ScanPortal({ branchSlug }: { branchSlug: string }) {
     }
   };
 
-  const executeScan = useCallback(
-    async (rawToken: string) => {
-      if (!shift) return;
-      const cleanToken = rawToken.trim();
-      if (cleanToken.length < 16) {
-        setErrorMsg("El código QR debe tener al menos 16 caracteres.");
-        return;
-      }
-
-      setBusy(true);
-      setErrorMsg(null);
-      setSuccessMsg(null);
-
-      try {
-        if (mode === "coupon") {
-          const res = await scanApiRequest<ScanCouponResult>(
-            "/api/coupons/validate",
-            {
-              method: "POST",
-              headers: { "X-Pulso-Operator-Token": shift.sessionToken },
-              body: JSON.stringify({ couponToken: cleanToken }),
-            }
-          );
-          if (!res.ok) {
-            setScannedCoupon(null);
-            setErrorMsg(res.error.message);
-            return;
-          }
-          setQrInput(cleanToken);
-          setScannedCard(null);
-          setScannedCoupon(res.data);
-          return;
-        }
-
-        const res = await scanApiRequest<ScanCardResult>("/api/loyalty/scan", {
-          method: "POST",
-          headers: { "X-Pulso-Operator-Token": shift.sessionToken },
-          body: JSON.stringify({ cardToken: cleanToken }),
-        });
-
-        if (!res.ok) {
-          setScannedCard(null);
-          setErrorMsg(res.error.message);
-          return;
-        }
-        setQrInput(cleanToken);
-        setScannedCoupon(null);
-        setScannedCard(res.data);
-      } finally {
-        setBusy(false);
-      }
-    },
-    [mode, shift]
-  );
-
   const startCamera = async () => {
-    setCameraMessage(null);
     setErrorMsg(null);
-    if (
-      typeof navigator === "undefined" ||
-      !navigator.mediaDevices?.getUserMedia
-    ) {
-      setCameraMessage(
-        "Este navegador no permite abrir la cámara. Ingresa o pega el código manualmente."
-      );
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "environment" },
-        audio: false,
-      });
-      streamRef.current = stream;
-      setCameraActive(true);
-
-      window.setTimeout(() => {
-        const video = videoRef.current;
-        if (!video) return;
-        video.srcObject = stream;
-        void video.play().catch(() => {});
-
-        const DetectorCtor = (
-          window as unknown as {
-            BarcodeDetector?: new (opts: { formats: string[] }) => {
-              detect: (
-                src: HTMLVideoElement
-              ) => Promise<Array<{ rawValue?: string }>>;
-            };
-          }
-        ).BarcodeDetector;
-
-        if (!DetectorCtor) {
-          setCameraMessage(
-            "Cámara activa, pero este navegador no soporta lectura QR nativa. Usa Chrome/Android o pega el código."
-          );
-          return;
-        }
-
-        const detector = new DetectorCtor({ formats: ["qr_code"] });
-        const tick = async () => {
-          if (!streamRef.current || !videoRef.current) return;
-          if (videoRef.current.readyState >= 2) {
-            try {
-              const found = await detector.detect(videoRef.current);
-              const val = found[0]?.rawValue?.trim();
-              if (val && val.length >= 16) {
-                stopCamera();
-                await executeScan(val);
-                return;
-              }
-            } catch {
-              // continue scanning
-            }
-          }
-          if (streamRef.current) {
-            window.setTimeout(() => void tick(), 320);
-          }
-        };
-        window.setTimeout(() => void tick(), 380);
-      }, 60);
-    } catch {
-      setCameraMessage("No se obtuvo permiso para usar la cámara.");
-      stopCamera();
-    }
+    await startQrCamera();
   };
 
   const handleEarn = async (e: FormEvent<HTMLFormElement>) => {
@@ -896,6 +826,7 @@ export function ScanPortal({ branchSlug }: { branchSlug: string }) {
                     onClick={() => {
                       setMode("card");
                       setScannedCoupon(null);
+                      resetDuplicateGuard();
                     }}
                     className={`flex cursor-pointer items-center justify-center gap-2 rounded-xl py-2.5 text-[13.5px] font-semibold transition-colors ${
                       mode === "card"
@@ -911,6 +842,7 @@ export function ScanPortal({ branchSlug }: { branchSlug: string }) {
                     onClick={() => {
                       setMode("coupon");
                       setScannedCard(null);
+                      resetDuplicateGuard();
                     }}
                     className={`flex cursor-pointer items-center justify-center gap-2 rounded-xl py-2.5 text-[13.5px] font-semibold transition-colors ${
                       mode === "coupon"
@@ -925,26 +857,31 @@ export function ScanPortal({ branchSlug }: { branchSlug: string }) {
 
                 {/* Camera + Manual QR Input */}
                 <div className="rounded-2xl border border-[#18181f]/10 bg-white p-4 space-y-3 shadow-xs">
-                  {cameraActive ? (
-                    <div className="space-y-2.5">
-                      <div className="relative overflow-hidden rounded-xl bg-black aspect-[4/3]">
-                        <video
-                          ref={videoRef}
-                          playsInline
-                          muted
-                          className="h-full w-full object-cover"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        onClick={stopCamera}
-                        className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#18181f]/14 bg-white py-3 text-[14px] font-semibold text-[#17171d]"
-                      >
-                        <CameraOff className="h-4 w-4" />
-                        <span>Detener cámara</span>
-                      </button>
+                  <div className={cameraVisible ? "space-y-2.5" : "hidden"}>
+                    <div className="relative overflow-hidden rounded-xl bg-black aspect-[4/3]">
+                      <video
+                        ref={videoRef}
+                        playsInline
+                        muted
+                        autoPlay
+                        className="h-full w-full object-cover"
+                      />
+                      {cameraStarting && !cameraActive && (
+                        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/45 text-[13px] font-medium text-white">
+                          Iniciando cámara…
+                        </div>
+                      )}
                     </div>
-                  ) : (
+                    <button
+                      type="button"
+                      onClick={stopCamera}
+                      className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#18181f]/14 bg-white py-3 text-[14px] font-semibold text-[#17171d]"
+                    >
+                      <CameraOff className="h-4 w-4" />
+                      <span>Detener cámara</span>
+                    </button>
+                  </div>
+                  {!cameraVisible && (
                     <button
                       type="button"
                       onClick={() => void startCamera()}
