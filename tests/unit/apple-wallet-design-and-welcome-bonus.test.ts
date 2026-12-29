@@ -16,7 +16,9 @@ import { enrollCustomerInProgram } from "@/lib/features/loyalty/enrollment-servi
 import { resolvePublishedWelcomeBonus } from "@/lib/features/loyalty/rules-calculator";
 import {
   buildPassKitManifest,
+  extractPublicHttpsOriginFromRequest,
   isValidPngBuffer,
+  resolveAppleWebServiceUrl,
   signAndPackageApplePass,
 } from "@/lib/features/wallet/apple-wallet";
 import { generateAddToGoogleWalletLink } from "@/lib/features/wallet/google-wallet";
@@ -2010,5 +2012,358 @@ describe("Apple Wallet Pass Design + Welcome Bonus end-to-end verification", () 
     expect(legacyCall.alreadyEnrolled).toBe(true);
     expect(legacyCall.loyaltyAccount.balance).toBe(0);
     expect(db.loyalty_ledger).toHaveLength(1);
+  });
+
+  it("Regression: published CASHBACK pass keeps identical design, assets, balance, QR, serial, auth & staging webServiceURL between initial issue and PassKit recovery", async () => {
+    const db = new InMemoryLoyaltyDb();
+    const adminClient = db.createAdminClient();
+    const businessId = randomUUID();
+    const branchId = randomUUID();
+    const programId = randomUUID();
+    const versionId = randomUUID();
+    const customerId = randomUUID();
+    const accountId = randomUUID();
+
+    const businessLogoUrl = "https://wallet.argus-ai.dev/storage/cashback-logo.jpg";
+    const iconUrl = "https://wallet.argus-ai.dev/storage/cashback-icon.png";
+    const stripUrl = "https://wallet.argus-ai.dev/storage/cashback-strip.jpg";
+
+    const [iconPngBuf, logoJpegBuf, stripJpegBuf] = await Promise.all([
+      sharp({
+        create: { width: 120, height: 120, channels: 4, background: { r: 24, g: 66, b: 52, alpha: 1 } },
+      })
+        .png()
+        .toBuffer(),
+      sharp({
+        create: { width: 200, height: 300, channels: 3, background: { r: 217, g: 79, b: 38 } },
+      })
+        .jpeg({ quality: 90 })
+        .toBuffer(),
+      sharp({
+        create: { width: 900, height: 300, channels: 3, background: { r: 28, g: 92, b: 68 } },
+      })
+        .jpeg({ quality: 90 })
+        .toBuffer(),
+    ]);
+
+    const mockFetch: typeof fetch = vi.fn(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === iconUrl) {
+        return new Response(new Uint8Array(iconPngBuf), { status: 200, headers: { "content-type": "image/png" } });
+      }
+      if (url === businessLogoUrl) {
+        return new Response(new Uint8Array(logoJpegBuf), { status: 200, headers: { "content-type": "image/jpeg" } });
+      }
+      if (url === stripUrl) {
+        return new Response(new Uint8Array(stripJpegBuf), { status: 200, headers: { "content-type": "image/jpeg" } });
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    db.businesses.push({
+      id: businessId,
+      name: "FonDue",
+      currency: "MXN",
+      logo_url: businessLogoUrl,
+    });
+    db.branches.push({
+      id: branchId,
+      business_id: businessId,
+      name: "Sucursal Principal",
+      status: "ACTIVE",
+    });
+    db.loyalty_programs.push({
+      id: programId,
+      business_id: businessId,
+      name: "Tarjeta de cashback",
+      type: "CASHBACK",
+      status: "ACTIVE",
+      enrollment_slug: "tarjeta-de-cashback-regression",
+    });
+    db.loyalty_program_versions.push({
+      id: versionId,
+      business_id: businessId,
+      program_id: programId,
+      version: 1,
+      effective_until: null,
+      rules: {
+        programType: "CASHBACK",
+        cashbackBps: 100,
+        rounding: "ROUND_HALF_UP",
+        minPurchaseMinor: null,
+        minRedeemMinor: null,
+        maxEarnPerOperationMinor: null,
+      },
+    });
+    db.card_designs.push({
+      id: randomUUID(),
+      business_id: businessId,
+      program_id: programId,
+      version: 1,
+      background_color: "#184234",
+      foreground_color: "#FFFFFF",
+      label_color: "#D94F26",
+      logo_url: null, // Exercises published merchant logo fallback via businesses.logo_url
+      icon_url: iconUrl,
+      strip_image_url: stripUrl,
+      design_config: {
+        businessName: "Café Central",
+        terms: "Aplica en consumo en sucursal.",
+        links: [],
+        extraSections: [],
+      },
+      is_current: true,
+    });
+    db.customers.push({
+      id: customerId,
+      business_id: businessId,
+      full_name: "Diego Ramírez",
+      email: "diego-cashback@example.com",
+      email_normalized: "diego-cashback@example.com",
+      status: "ACTIVE",
+    });
+    db.loyalty_accounts.push({
+      id: accountId,
+      business_id: businessId,
+      customer_id: customerId,
+      program_id: programId,
+      status: "ACTIVE",
+      balance: 12550, // $125.50 MXN
+      lifetime_earned: 12550,
+      lifetime_redeemed: 0,
+      balance_version: 2,
+      welcome_bonus_status: "NOT_APPLICABLE",
+      welcome_bonus_amount: 0,
+      welcome_bonus_program_version_id: null,
+    });
+
+    const initialQrToken = "cashback_initial_qr_token_256bit_for_regression_test_0001";
+    db.loyalty_card_tokens.push({
+      id: randomUUID(),
+      business_id: businessId,
+      loyalty_account_id: accountId,
+      token_hash: sha256Hex(initialQrToken),
+      status: "ACTIVE",
+    });
+
+    // Simulate staging deployment where env still carries production APPLE_WALLET_WEB_SERVICE_URL
+    // (the exact condition that caused iOS Wallet to fetch updates from main instead of staging)
+    const stagingRequest = new Request("https://dashboard-staging.appca.app/api/wallet/issue", {
+      method: "POST",
+      headers: {
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "dashboard-staging.appca.app",
+      },
+    });
+    const stagingOrigin = extractPublicHttpsOriginFromRequest(stagingRequest);
+    expect(stagingOrigin).toBe("https://dashboard-staging.appca.app");
+
+    const initialIssued = await issueAppleWalletPass({
+      adminClient,
+      businessId,
+      loyaltyAccountId: accountId,
+      qrCardToken: initialQrToken,
+      env: fixture.env, // Has APPLE_WALLET_WEB_SERVICE_URL = https://dashboard.appca.app/api/wallet/apple/v1
+      requestOrigin: stagingOrigin,
+      fetchImpl: mockFetch,
+    });
+
+    const initialEntries = readPkpassZip(initialIssued.pkpassBuffer);
+    const initialPass = JSON.parse(initialEntries["pass.json"].toString("utf8")) as {
+      serialNumber: string;
+      passTypeIdentifier: string;
+      webServiceURL: string;
+      authenticationToken: string;
+      organizationName: string;
+      description: string;
+      backgroundColor: string;
+      foregroundColor: string;
+      labelColor: string;
+      barcodes: Array<{ format: string; message: string; altText: string }>;
+      storeCard: {
+        headerFields?: Array<Record<string, unknown>>;
+        primaryFields?: Array<Record<string, unknown>>;
+        secondaryFields?: Array<Record<string, unknown>>;
+        backFields?: Array<Record<string, unknown>>;
+      };
+    };
+
+    // PassKit update request arriving at the pass's own webServiceURL on staging
+    const passkitRequest = new Request(
+      `${initialPass.webServiceURL}/v1/passes/${encodeURIComponent(initialPass.passTypeIdentifier)}/${encodeURIComponent(initialPass.serialNumber)}`,
+      {
+        method: "GET",
+        headers: {
+          "x-forwarded-proto": "https",
+          "x-forwarded-host": "dashboard-staging.appca.app",
+          authorization: `ApplePass ${initialPass.authenticationToken}`,
+        },
+      }
+    );
+    const walletPassRow = db.wallet_passes[0];
+    expect(walletPassRow.auth_token_hash).toBe(sha256Hex(initialPass.authenticationToken));
+
+    const recovered = await buildLatestAppleWalletPass({
+      adminClient,
+      walletPassId: String(walletPassRow.id),
+      businessId,
+      loyaltyAccountId: accountId,
+      authenticationToken: initialPass.authenticationToken,
+      env: fixture.env,
+      requestOrigin: extractPublicHttpsOriginFromRequest(passkitRequest),
+      fetchImpl: mockFetch,
+    });
+
+    const recoveredEntries = readPkpassZip(recovered.pkpassBuffer);
+    const recoveredPass = JSON.parse(recoveredEntries["pass.json"].toString("utf8")) as typeof initialPass;
+
+    // 1. Both initial and PassKit-updated passes target staging (never production dashboard.appca.app)
+    expect(initialPass.webServiceURL).toBe("https://dashboard-staging.appca.app/api/wallet/apple/v1");
+    expect(recoveredPass.webServiceURL).toBe("https://dashboard-staging.appca.app/api/wallet/apple/v1");
+
+    // 2. Identical pass identity, style, merchant branding, colors, and cashback balance layout
+    expect(recoveredPass.serialNumber).toBe(initialPass.serialNumber);
+    expect(recoveredPass.passTypeIdentifier).toBe(initialPass.passTypeIdentifier);
+    expect(recoveredPass.authenticationToken).toBe(initialPass.authenticationToken);
+    expect(recoveredPass.organizationName).toBe("Café Central");
+    expect(initialPass.organizationName).toBe("Café Central");
+    expect(recoveredPass.description).toBe(initialPass.description);
+    expect(recoveredPass.backgroundColor).toBe("rgb(24, 66, 52)");
+    expect(recoveredPass.foregroundColor).toBe("rgb(255, 255, 255)");
+    expect(recoveredPass.labelColor).toBe("rgb(217, 79, 38)");
+
+    expect(initialPass.storeCard.headerFields).toEqual([
+      expect.objectContaining({
+        key: "balance",
+        label: "CASHBACK DISPONIBLE",
+        value: 125.5,
+        currencyCode: "MXN",
+      }),
+    ]);
+    expect(initialPass.storeCard.primaryFields).toEqual([]);
+    expect(recoveredPass.storeCard.headerFields).toEqual(initialPass.storeCard.headerFields);
+    expect(recoveredPass.storeCard.primaryFields).toEqual([]);
+    expect(recoveredPass.storeCard.secondaryFields).toEqual(initialPass.storeCard.secondaryFields);
+    expect(recoveredPass.storeCard.backFields).toEqual(initialPass.storeCard.backFields);
+
+    // 3. Exact same merchant image hashes across all resolutions (no fallback to Appca bundled PNGs)
+    const assetsDir = path.join(process.cwd(), "public", "wallet", "apple");
+    const bundledIconSha = createHash("sha256")
+      .update(fs.readFileSync(path.join(assetsDir, "icon.png")))
+      .digest("hex");
+    const bundledLogoSha = createHash("sha256")
+      .update(fs.readFileSync(path.join(assetsDir, "logo.png")))
+      .digest("hex");
+
+    for (const assetName of [
+      "icon.png",
+      "icon@2x.png",
+      "logo.png",
+      "logo@2x.png",
+      "strip.png",
+      "strip@2x.png",
+    ]) {
+      expect(initialEntries[assetName]).toBeDefined();
+      expect(recoveredEntries[assetName]).toBeDefined();
+      expect(isValidPngBuffer(initialEntries[assetName])).toBe(true);
+      expect(isValidPngBuffer(recoveredEntries[assetName])).toBe(true);
+
+      const initialSha = createHash("sha256").update(initialEntries[assetName]).digest("hex");
+      const recoveredSha = createHash("sha256").update(recoveredEntries[assetName]).digest("hex");
+      expect(recoveredSha).toBe(initialSha);
+    }
+
+    expect(createHash("sha256").update(recoveredEntries["icon.png"]).digest("hex")).not.toBe(
+      bundledIconSha
+    );
+    expect(createHash("sha256").update(recoveredEntries["logo.png"]).digest("hex")).not.toBe(
+      bundledLogoSha
+    );
+
+    // 4. QR remains valid, scannable, and persisted; balance and auth hash remain intact
+    expect(initialPass.barcodes[0]).toMatchObject({
+      format: "PKBarcodeFormatQR",
+      message: initialQrToken,
+      altText: initialPass.serialNumber,
+    });
+    expect(recoveredPass.barcodes[0]).toMatchObject({
+      format: "PKBarcodeFormatQR",
+      altText: initialPass.serialNumber,
+    });
+    expect(
+      db.loyalty_card_tokens.some(
+        (t) => t.token_hash === sha256Hex(recoveredPass.barcodes[0].message) && t.status === "ACTIVE"
+      )
+    ).toBe(true);
+    expect(db.loyalty_accounts[0].balance).toBe(12550);
+    expect(db.wallet_passes[0].auth_token_hash).toBe(sha256Hex(initialPass.authenticationToken));
+  });
+
+  it("Regression: resolveAppleWebServiceUrl honors staging origins & NEXT_PUBLIC_DASHBOARD_URL while rejecting spoofed hosts", () => {
+    // 1. Sibling subdomain (staging) overrides default production self-hosted PassKit origin
+    expect(
+      resolveAppleWebServiceUrl({
+        env: {
+          APPLE_WALLET_WEB_SERVICE_URL: "https://dashboard.appca.app/api/wallet/apple/v1",
+          NEXT_PUBLIC_APP_URL: "https://dashboard.appca.app",
+        },
+        requestOrigin: "https://dashboard-staging.appca.app",
+      })
+    ).toBe("https://dashboard-staging.appca.app/api/wallet/apple/v1");
+
+    // 2. NEXT_PUBLIC_DASHBOARD_URL takes precedence over NEXT_PUBLIC_APP_URL when APPLE_WALLET_WEB_SERVICE_URL is unset
+    expect(
+      resolveAppleWebServiceUrl({
+        env: {
+          NEXT_PUBLIC_DASHBOARD_URL: "https://dashboard-staging.appca.app",
+          NEXT_PUBLIC_APP_URL: "https://dashboard.appca.app",
+        },
+      })
+    ).toBe("https://dashboard-staging.appca.app/api/wallet/apple/v1");
+
+    // 3. Spoofed / untrusted request origins are strictly ignored (no PassKit auth token exfiltration)
+    for (const untrusted of [
+      "https://evil.example.com",
+      "https://appca.app.evil.com",
+      "https://evil-appca.app",
+      "http://dashboard-staging.appca.app",
+      "http://localhost:3000",
+      "https://127.0.0.1",
+    ]) {
+      expect(
+        resolveAppleWebServiceUrl({
+          env: {
+            APPLE_WALLET_WEB_SERVICE_URL: "https://dashboard.appca.app/api/wallet/apple/v1",
+          },
+          requestOrigin: untrusted,
+        })
+      ).toBe("https://dashboard.appca.app/api/wallet/apple/v1");
+    }
+
+    // 4. Dedicated external/custom PassKit path is never overwritten by requestOrigin
+    expect(
+      resolveAppleWebServiceUrl({
+        env: {
+          APPLE_WALLET_WEB_SERVICE_URL: "https://passkit.appca.app/custom/passkit/v1",
+        },
+        requestOrigin: "https://dashboard-staging.appca.app",
+      })
+    ).toBe("https://passkit.appca.app/custom/passkit/v1");
+
+    // 5. extractPublicHttpsOriginFromRequest rejects non-HTTPS and malformed headers
+    expect(
+      extractPublicHttpsOriginFromRequest(
+        new Request("http://localhost:3000/api/wallet/issue", {
+          headers: { "x-forwarded-proto": "http", "x-forwarded-host": "dashboard-staging.appca.app" },
+        })
+      )
+    ).toBeNull();
+    expect(
+      extractPublicHttpsOriginFromRequest(
+        new Request("http://localhost:3000/api/wallet/issue", {
+          headers: { "x-forwarded-proto": "https", "x-forwarded-host": "bad host/evil" },
+        })
+      )
+    ).toBeNull();
   });
 });

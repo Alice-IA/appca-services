@@ -55,6 +55,132 @@ export function isAppleWalletSigningConfigured(env: EnvMap = process.env): boole
   return getAppleWalletSigningReadiness(env).ready;
 }
 
+const PUBLIC_MULTI_LABEL_SUFFIXES = new Set([
+  "co.uk",
+  "org.uk",
+  "ac.uk",
+  "com.mx",
+  "org.mx",
+  "gob.mx",
+  "com.br",
+  "com.ar",
+  "com.co",
+  "com.pe",
+  "com.au",
+  "net.au",
+  "org.au",
+  "co.jp",
+  "ne.jp",
+  "vercel.app",
+  "pages.dev",
+  "netlify.app",
+  "onrender.com",
+  "fly.dev",
+  "herokuapp.com",
+  "insforge.app",
+  "workers.dev",
+  "azurewebsites.net",
+  "cloudfront.net",
+]);
+
+function isNonPublicHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!lower) return true;
+  if (
+    lower === "localhost" ||
+    lower === "0.0.0.0" ||
+    lower === "::1" ||
+    lower.endsWith(".localhost") ||
+    lower.endsWith(".local") ||
+    lower.endsWith(".internal")
+  ) {
+    return true;
+  }
+  // Reject IPv4 and IPv6 literals
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(lower) || lower.includes(":")) {
+    return true;
+  }
+  // Require at least two dot-separated labels
+  return !lower.includes(".");
+}
+
+function parsePublicHttpsOrigin(raw?: string | null): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    if (isNonPublicHostname(parsed.hostname)) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function extractTrustedParentDomain(hostname: string): string | null {
+  const labels = hostname.trim().toLowerCase().split(".").filter(Boolean);
+  // Require a subdomain (e.g., `dashboard.appca.app`) so its parent (`appca.app`) is specific
+  if (labels.length < 3) return null;
+  const parent = labels.slice(-2).join(".");
+  if (PUBLIC_MULTI_LABEL_SUFFIXES.has(parent)) return null;
+  return parent;
+}
+
+function isStandardSelfHostedPassKitPath(pathname: string): boolean {
+  const clean = pathname.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+  return clean === "/api/wallet/apple/v1" || clean === "/api/wallet/apple";
+}
+
+/**
+ * Safely extracts the public HTTPS origin (`https://<host>`) from an incoming Request,
+ * respecting reverse-proxy headers (`x-forwarded-proto` / `x-forwarded-host`).
+ * Returns `null` for `http:`, localhost, IP literals, or malformed headers.
+ */
+export function extractPublicHttpsOriginFromRequest(
+  request?: Pick<Request, "url" | "headers"> | null
+): string | null {
+  if (!request) return null;
+
+  const rawForwardedHost = request.headers
+    .get("x-forwarded-host")
+    ?.split(",")[0]
+    ?.trim();
+  const rawHost = request.headers.get("host")?.split(",")[0]?.trim();
+  const hostCandidate = rawForwardedHost || rawHost || "";
+
+  let fallbackProto = "";
+  let urlOrigin: string | null = null;
+  try {
+    const parsedUrl = new URL(request.url);
+    fallbackProto = parsedUrl.protocol.replace(/:$/, "").toLowerCase();
+    urlOrigin = parsePublicHttpsOrigin(parsedUrl.origin);
+  } catch {
+    // Ignore unparseable request.url
+  }
+
+  if (hostCandidate) {
+    const rawForwardedProto = request.headers
+      .get("x-forwarded-proto")
+      ?.split(",")[0]
+      ?.trim()
+      .toLowerCase();
+    const effectiveProto = rawForwardedProto || fallbackProto;
+    if (effectiveProto === "https") {
+      // Reject hosts containing path/query/credentials characters
+      if (!/^[A-Za-z0-9.-]+(?::\d{1,5})?$/.test(hostCandidate)) {
+        return null;
+      }
+      const headerOrigin = parsePublicHttpsOrigin(`https://${hostCandidate}`);
+      if (headerOrigin) {
+        return headerOrigin;
+      }
+    }
+  }
+
+  return urlOrigin;
+}
+
 export function normalizeAppleWebServiceUrl(
   rawUrl?: string | null,
   fallbackAppUrl?: string | null
@@ -70,6 +196,80 @@ export function normalizeAppleWebServiceUrl(
   } catch {
     return "https://dashboard.appca.app/api/wallet/apple/v1";
   }
+}
+
+/**
+ * Resolves the PassKit `webServiceURL` for the current environment while preventing
+ * cross-environment hijack (e.g., staging passes phoning home to production `dashboard.appca.app`
+ * and being overwritten with an older pass layout right after tapping Add in Apple Wallet).
+ *
+ * Security:
+ * - Only overrides the configured origin when `requestOrigin` is a valid public HTTPS origin,
+ *   the configured URL targets this app's self-hosted PassKit route (`/api/wallet/apple[/v1]`),
+ *   AND `requestOrigin` is explicitly configured or shares the same non-public-suffix parent
+ *   domain as the configured Dashboard/PassKit host (e.g., `dashboard-staging.appca.app` <->
+ *   `dashboard.appca.app`). Untrusted hosts (e.g. `evil.com`) are always ignored.
+ */
+export function resolveAppleWebServiceUrl(params?: {
+  env?: EnvMap;
+  requestOrigin?: string | null;
+}): string {
+  const env = params?.env ?? process.env;
+  const fallbackDashboardUrl =
+    env.NEXT_PUBLIC_DASHBOARD_URL?.trim() || env.NEXT_PUBLIC_APP_URL?.trim() || null;
+
+  const baseUrl = normalizeAppleWebServiceUrl(
+    env.APPLE_WALLET_WEB_SERVICE_URL,
+    fallbackDashboardUrl
+  );
+
+  const validRequestOrigin = parsePublicHttpsOrigin(params?.requestOrigin);
+  if (!validRequestOrigin) {
+    return baseUrl;
+  }
+
+  let parsedBase: URL;
+  try {
+    parsedBase = new URL(baseUrl);
+  } catch {
+    return baseUrl;
+  }
+
+  if (!isStandardSelfHostedPassKitPath(parsedBase.pathname)) {
+    return baseUrl;
+  }
+
+  const cleanPath = parsedBase.pathname.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+  if (validRequestOrigin === parsedBase.origin) {
+    return `${parsedBase.origin}${cleanPath}`;
+  }
+
+  const explicitTrustedOrigins = new Set<string>();
+  const originCandidates = [
+    env.APPLE_WALLET_WEB_SERVICE_URL,
+    env.NEXT_PUBLIC_DASHBOARD_URL,
+    env.NEXT_PUBLIC_APP_URL,
+    ...(env.SCAN_ALLOWED_ORIGINS?.split(",") ?? []),
+  ];
+  for (const candidate of originCandidates) {
+    const parsedOrigin = parsePublicHttpsOrigin(candidate);
+    if (parsedOrigin) {
+      explicitTrustedOrigins.add(parsedOrigin);
+    }
+  }
+
+  if (explicitTrustedOrigins.has(validRequestOrigin)) {
+    return `${validRequestOrigin}${cleanPath}`;
+  }
+
+  // Allow sibling subdomains under the same owned parent domain (e.g., dashboard-staging.appca.app)
+  const reqHost = new URL(validRequestOrigin).hostname.toLowerCase();
+  const baseParent = extractTrustedParentDomain(parsedBase.hostname);
+  if (baseParent && reqHost.endsWith(`.${baseParent}`) && reqHost.length > baseParent.length + 1) {
+    return `${validRequestOrigin}${cleanPath}`;
+  }
+
+  return baseUrl;
 }
 
 export function decodeBase64Flexible(raw: string): Buffer {
@@ -97,7 +297,8 @@ export function decodeWwdrCertToPem(rawBase64OrPem: string): string {
 
 export function getAppleWalletConfig(
   env: EnvMap = process.env,
-  correlationId?: string
+  correlationId?: string,
+  options?: { requestOrigin?: string | null }
 ): AppleWalletSigningConfig {
   const readiness = getAppleWalletSigningReadiness(env);
   if (!readiness.ready) {
@@ -126,10 +327,10 @@ export function getAppleWalletConfig(
     });
   }
 
-  const webServiceUrl = normalizeAppleWebServiceUrl(
-    env.APPLE_WALLET_WEB_SERVICE_URL,
-    env.NEXT_PUBLIC_APP_URL
-  );
+  const webServiceUrl = resolveAppleWebServiceUrl({
+    env,
+    requestOrigin: options?.requestOrigin,
+  });
 
   return {
     teamId,
@@ -799,6 +1000,7 @@ export async function signAndPackageApplePass(params: {
   context: WalletPassRenderContext;
   authenticationToken?: string;
   env?: EnvMap;
+  requestOrigin?: string | null;
   assetsDir?: string;
   fetchImpl?: typeof fetch;
   correlationId?: string;
@@ -809,7 +1011,9 @@ export async function signAndPackageApplePass(params: {
   passTypeIdentifier: string;
   webServiceUrl: string;
 }> {
-  const config = getAppleWalletConfig(params.env, params.correlationId);
+  const config = getAppleWalletConfig(params.env, params.correlationId, {
+    requestOrigin: params.requestOrigin,
+  });
 
   const authToken =
     params.authenticationToken?.trim() ||

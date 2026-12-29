@@ -63,6 +63,142 @@ function normalizeDesignExtraSections(
   return out;
 }
 
+/**
+ * Computes the latest valid ISO timestamp among a list of candidate timestamps
+ * using numeric epoch comparison (safe across mixed timezone offsets and fractional seconds).
+ */
+export function computeEffectivePassUpdatedAtIso(
+  timestamps: Array<string | null | undefined>
+): string | null {
+  let latestIso: string | null = null;
+  let latestMs = -Infinity;
+
+  for (const raw of timestamps) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const ms = Date.parse(raw);
+    if (!Number.isFinite(ms)) continue;
+    if (ms > latestMs) {
+      latestMs = ms;
+      latestIso = raw;
+    }
+  }
+
+  return latestIso;
+}
+
+/**
+ * Evaluates HTTP `If-Modified-Since` at RFC 9110 whole-second granularity so
+ * unchanged passes reliably receive `304 Not Modified` even when database timestamps
+ * include sub-second milliseconds, while any later second triggers a fresh `200`.
+ */
+export function isPassUnmodifiedSince(
+  effectiveUpdatedAt: string | null | undefined,
+  ifModifiedSince: string | null | undefined
+): boolean {
+  if (!effectiveUpdatedAt || !ifModifiedSince) return false;
+  const updatedMs = Date.parse(effectiveUpdatedAt);
+  const sinceMs = Date.parse(ifModifiedSince);
+  if (!Number.isFinite(updatedMs) || !Number.isFinite(sinceMs)) return false;
+  return Math.floor(updatedMs / 1000) <= Math.floor(sinceMs / 1000);
+}
+
+/**
+ * Resolves the true content-modification timestamp for one or more Apple Wallet passes
+ * by combining `wallet_passes.created_at` with the latest mutation timestamp across the
+ * rendered source-of-truth entities (`loyalty_accounts`, `card_designs` where `is_current`,
+ * `loyalty_programs`, active `loyalty_program_versions`, active `rewards`, `businesses`,
+ * and `customers`).
+ *
+ * Crucially, this detects published design edits (e.g. `background_color` changes in
+ * `card_designs`) without relying on `wallet_passes.updated_at` — avoiding both stale
+ * `204`/`304` responses after design edits AND download-triggered `updated_at` loops.
+ */
+export async function resolveApplePassesEffectiveUpdatedAt(params: {
+  adminClient: InsForgeClient;
+  passes: Array<{
+    loyaltyAccountId: string;
+    createdAt?: string | null;
+    updatedAt?: string | null;
+  }>;
+}): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  if (params.passes.length === 0) return result;
+
+  const uniqueAccountIds = Array.from(
+    new Set(params.passes.map((p) => p.loyaltyAccountId).filter(Boolean))
+  );
+
+  const accountRowsById = new Map<string, Record<string, unknown>>();
+  if (uniqueAccountIds.length > 0) {
+    const resp = await params.adminClient.database
+      .from("loyalty_accounts")
+      .select(
+        "id, updated_at, businesses(updated_at), customers(updated_at), loyalty_programs(updated_at, card_designs(updated_at, is_current), loyalty_program_versions(created_at, effective_until), rewards(updated_at, status))"
+      )
+      .in("id", uniqueAccountIds);
+
+    if (!resp.error && Array.isArray(resp.data)) {
+      for (const row of resp.data as Array<Record<string, unknown>>) {
+        if (typeof row.id === "string") {
+          accountRowsById.set(row.id, row);
+        }
+      }
+    }
+  }
+
+  for (const pass of params.passes) {
+    const acc = accountRowsById.get(pass.loyaltyAccountId);
+    const sourceTimestamps: Array<string | null | undefined> = [];
+
+    if (acc) {
+      sourceTimestamps.push(acc.updated_at as string | null | undefined);
+
+      const biz = acc.businesses as { updated_at?: string | null } | null | undefined;
+      const cust = acc.customers as { updated_at?: string | null } | null | undefined;
+      const prog = acc.loyalty_programs as
+        | {
+            updated_at?: string | null;
+            card_designs?: Array<{ updated_at?: string | null; is_current?: boolean }>;
+            loyalty_program_versions?: Array<{
+              created_at?: string | null;
+              effective_until?: string | null;
+            }>;
+            rewards?: Array<{ updated_at?: string | null; status?: string }>;
+          }
+        | null
+        | undefined;
+
+      sourceTimestamps.push(biz?.updated_at, cust?.updated_at, prog?.updated_at);
+
+      const designs = prog?.card_designs ?? [];
+      const currentDesign = designs.find((d) => d.is_current) ?? designs[0];
+      sourceTimestamps.push(currentDesign?.updated_at);
+
+      const versions = prog?.loyalty_program_versions ?? [];
+      const activeVersion = versions.find((v) => v.effective_until == null) ?? versions[0];
+      sourceTimestamps.push(activeVersion?.created_at);
+
+      const activeRewards = (prog?.rewards ?? []).filter(
+        (r) => r && r.status !== "INACTIVE" && r.status !== "ARCHIVED"
+      );
+      for (const reward of activeRewards) {
+        sourceTimestamps.push(reward.updated_at);
+      }
+    }
+
+    const latestSource = computeEffectivePassUpdatedAtIso(sourceTimestamps);
+    const effective = latestSource
+      ? computeEffectivePassUpdatedAtIso([pass.createdAt, latestSource])
+      : computeEffectivePassUpdatedAtIso([pass.updatedAt, pass.createdAt]);
+
+    if (effective) {
+      result.set(pass.loyaltyAccountId, effective);
+    }
+  }
+
+  return result;
+}
+
 export async function loadPassRenderContext(params: {
   adminClient: InsForgeClient;
   businessId: string;
@@ -493,6 +629,7 @@ export async function issueAppleWalletPass(params: {
   loyaltyAccountId: string;
   qrCardToken: string;
   env?: Record<string, string | undefined>;
+  requestOrigin?: string | null;
   fetchImpl?: typeof fetch;
   correlationId?: string;
 }): Promise<{
@@ -502,7 +639,9 @@ export async function issueAppleWalletPass(params: {
   passTypeIdentifier: string;
 }> {
   // Validate Apple signing configuration upfront before querying or mutating DB state
-  getAppleWalletConfig(params.env, params.correlationId);
+  getAppleWalletConfig(params.env, params.correlationId, {
+    requestOrigin: params.requestOrigin,
+  });
 
   return runSerializedByAccount(
     `${params.businessId}:${params.loyaltyAccountId}`,
@@ -553,6 +692,7 @@ export async function issueAppleWalletPass(params: {
         context: ctx,
         authenticationToken: authToken,
         env: params.env,
+        requestOrigin: params.requestOrigin,
         fetchImpl: params.fetchImpl,
         correlationId: params.correlationId,
       });
@@ -661,6 +801,7 @@ export async function buildLatestAppleWalletPass(params: {
   loyaltyAccountId: string;
   authenticationToken: string;
   env?: Record<string, string | undefined>;
+  requestOrigin?: string | null;
   fetchImpl?: typeof fetch;
   correlationId?: string;
 }): Promise<{
@@ -668,7 +809,9 @@ export async function buildLatestAppleWalletPass(params: {
   filename: string;
   balanceVersion: number;
 }> {
-  getAppleWalletConfig(params.env, params.correlationId);
+  getAppleWalletConfig(params.env, params.correlationId, {
+    requestOrigin: params.requestOrigin,
+  });
 
   const { rawToken: freshQrToken, tokenHash: freshQrTokenHash } =
     generateOpaqueToken();
@@ -703,6 +846,7 @@ export async function buildLatestAppleWalletPass(params: {
     context: ctx,
     authenticationToken: params.authenticationToken,
     env: params.env,
+    requestOrigin: params.requestOrigin,
     fetchImpl: params.fetchImpl,
     correlationId: params.correlationId,
   });

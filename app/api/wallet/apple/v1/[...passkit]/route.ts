@@ -1,11 +1,17 @@
 import { NextResponse } from "next/server";
 import {
   extractApplePassAuthToken,
+  extractPublicHttpsOriginFromRequest,
   isAppleWalletSigningConfigured,
   parsePassKitRoute,
   verifyApplePassTokenHash,
 } from "@/lib/features/wallet/apple-wallet";
-import { buildLatestAppleWalletPass } from "@/lib/features/wallet/wallet-sync-service";
+import {
+  buildLatestAppleWalletPass,
+  computeEffectivePassUpdatedAtIso,
+  isPassUnmodifiedSince,
+  resolveApplePassesEffectiveUpdatedAt,
+} from "@/lib/features/wallet/wallet-sync-service";
 import { createInsForgeAdminClient } from "@/lib/insforge/admin-client";
 import { isInsForgeAdminConfigured } from "@/lib/insforge/env";
 import { createCorrelationId } from "@/lib/insforge/errors";
@@ -56,7 +62,7 @@ async function authorizePassRequest(params: {
   const { data } = await admin.database
     .from("wallet_passes")
     .select(
-      "id, business_id, loyalty_account_id, external_identifier, serial_number, auth_token_hash, updated_at"
+      "id, business_id, loyalty_account_id, external_identifier, serial_number, auth_token_hash, created_at, updated_at"
     )
     .eq("platform", "APPLE")
     .eq("serial_number", params.serialNumber)
@@ -90,6 +96,7 @@ async function authorizePassRequest(params: {
     loyalty_account_id: string;
     external_identifier: string | null;
     serial_number: string;
+    created_at?: string | null;
     updated_at: string;
   };
 }
@@ -228,17 +235,19 @@ export async function GET(
     const { data } = await admin.database
       .from("wallet_device_registrations")
       .select(
-        "wallet_passes(platform, external_identifier, serial_number, updated_at)"
+        "wallet_passes(loyalty_account_id, platform, external_identifier, serial_number, created_at, updated_at)"
       )
       .eq("device_library_identifier", parsed.deviceLibraryIdentifier);
 
-    const rows = (data ?? [])
+    const registeredPasses = (data ?? [])
       .map(
         (r) =>
           r.wallet_passes as unknown as {
+            loyalty_account_id?: string | null;
             platform: string;
             external_identifier: string | null;
             serial_number: string;
+            created_at?: string | null;
             updated_at: string;
           } | null
       )
@@ -246,9 +255,11 @@ export async function GET(
         (
           p
         ): p is {
+          loyalty_account_id?: string | null;
           platform: string;
           external_identifier: string | null;
           serial_number: string;
+          created_at?: string | null;
           updated_at: string;
         } => {
           if (!p) return false;
@@ -258,21 +269,41 @@ export async function GET(
             p.external_identifier.trim() === parsed.passTypeIdentifier.trim()
           );
         }
-      )
+      );
+
+    const effectiveMap = await resolveApplePassesEffectiveUpdatedAt({
+      adminClient: admin,
+      passes: registeredPasses
+        .filter((p): p is typeof p & { loyalty_account_id: string } =>
+          Boolean(p.loyalty_account_id)
+        )
+        .map((p) => ({
+          loyaltyAccountId: p.loyalty_account_id,
+          createdAt: p.created_at,
+          updatedAt: p.updated_at,
+        })),
+    });
+
+    const rows = registeredPasses
+      .map((p) => ({
+        ...p,
+        effective_updated_at:
+          (p.loyalty_account_id ? effectiveMap.get(p.loyalty_account_id) : null) ??
+          p.updated_at,
+      }))
       .filter(
         (p) =>
           !Number.isFinite(updatedSinceMs) ||
-          new Date(p.updated_at).getTime() > updatedSinceMs
+          Date.parse(p.effective_updated_at) > updatedSinceMs
       );
 
     if (rows.length === 0) {
       return new NextResponse(null, { status: 204 });
     }
 
-    const latestUpdated = rows.reduce(
-      (max, p) => (p.updated_at > max ? p.updated_at : max),
-      rows[0].updated_at
-    );
+    const latestUpdated =
+      computeEffectivePassUpdatedAtIso(rows.map((p) => p.effective_updated_at)) ??
+      rows[0].effective_updated_at;
 
     return NextResponse.json(
       {
@@ -297,13 +328,22 @@ export async function GET(
       return new NextResponse(null, { status: 401 });
     }
 
+    const effectiveMap = await resolveApplePassesEffectiveUpdatedAt({
+      adminClient: admin,
+      passes: [
+        {
+          loyaltyAccountId: pass.loyalty_account_id,
+          createdAt: pass.created_at,
+          updatedAt: pass.updated_at,
+        },
+      ],
+    });
+    const effectiveUpdatedAt =
+      effectiveMap.get(pass.loyalty_account_id) ?? pass.updated_at ?? pass.created_at;
+
     const ifModifiedSince = request.headers.get("if-modified-since");
-    if (ifModifiedSince && pass.updated_at) {
-      const sinceMs = Date.parse(ifModifiedSince);
-      const updatedMs = Date.parse(pass.updated_at);
-      if (Number.isFinite(sinceMs) && Number.isFinite(updatedMs) && updatedMs <= sinceMs) {
-        return new NextResponse(null, { status: 304 });
-      }
+    if (isPassUnmodifiedSince(effectiveUpdatedAt, ifModifiedSince)) {
+      return new NextResponse(null, { status: 304 });
     }
 
     if (!isAppleWalletSigningConfigured()) {
@@ -321,11 +361,12 @@ export async function GET(
         businessId: pass.business_id,
         loyaltyAccountId: pass.loyalty_account_id,
         authenticationToken: authToken,
+        requestOrigin: extractPublicHttpsOriginFromRequest(request),
         correlationId,
       });
 
-      const lastModified = pass.updated_at
-        ? new Date(pass.updated_at).toUTCString()
+      const lastModified = effectiveUpdatedAt
+        ? new Date(effectiveUpdatedAt).toUTCString()
         : new Date().toUTCString();
 
       return new Response(new Uint8Array(latest.pkpassBuffer), {

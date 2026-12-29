@@ -1,6 +1,9 @@
 import { cookies } from "next/headers";
 import { z } from "zod";
-import { isAppleWalletSigningConfigured } from "@/lib/features/wallet/apple-wallet";
+import {
+  extractPublicHttpsOriginFromRequest,
+  isAppleWalletSigningConfigured,
+} from "@/lib/features/wallet/apple-wallet";
 import {
   issueAppleWalletPass,
   issueGoogleWalletSaveLink,
@@ -132,6 +135,7 @@ export async function POST(request: Request): Promise<Response> {
         businessId: resolvedBusinessId,
         loyaltyAccountId: parsed.loyaltyAccountId,
         qrCardToken: parsed.qrCardToken,
+        requestOrigin: extractPublicHttpsOriginFromRequest(request),
         correlationId,
       });
 
