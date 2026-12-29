@@ -929,6 +929,83 @@ async function extractP12WithOpenSsl(params: {
   }
 }
 
+const MAX_P12_PEM_CACHE_ENTRIES = 8;
+const p12PemCache = new Map<string, { certPem: string; keyPem: string }>();
+
+/**
+ * Extracts client certificate and unencrypted private key PEM blocks from a PKCS#12 (`.p12`)
+ * bundle using OpenSSL (with automatic `-legacy` fallback for OpenSSL 3 + macOS Keychain exports).
+ *
+ * - Writes temporary files inside a `0o700` directory and always removes them in `finally`.
+ * - Caches the extracted PEM pair in memory keyed by a SHA-256 digest of `(p12, password)`.
+ * - Never logs or throws raw OpenSSL output, private keys, or passwords.
+ */
+export async function extractP12CertAndKeyPem(params: {
+  signerCertP12Buffer: Buffer;
+  signerCertPassword: string;
+}): Promise<{ certPem: string; keyPem: string }> {
+  const cacheKey = createHash("sha256")
+    .update(params.signerCertP12Buffer)
+    .update("\0", "utf8")
+    .update(params.signerCertPassword, "utf8")
+    .digest("hex");
+
+  const cached = p12PemCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "appca-p12-pem-"));
+  try {
+    await fs.chmod(tmpDir, 0o700).catch(() => {});
+
+    const p12Path = path.join(tmpDir, "signer.p12");
+    const signerCertPath = path.join(tmpDir, "signer.pem");
+    const signerKeyPath = path.join(tmpDir, "signer.key");
+
+    await fs.writeFile(p12Path, params.signerCertP12Buffer, { mode: 0o600 });
+
+    await extractP12WithOpenSsl({
+      p12Path,
+      certOutPath: signerCertPath,
+      keyOutPath: signerKeyPath,
+      password: params.signerCertPassword,
+    });
+
+    const [certPem, keyPem] = await Promise.all([
+      fs.readFile(signerCertPath, "utf8"),
+      fs.readFile(signerKeyPath, "utf8"),
+    ]);
+
+    if (
+      !certPem.includes("-----BEGIN CERTIFICATE-----") ||
+      !keyPem.includes("PRIVATE KEY-----")
+    ) {
+      throw new Error("El archivo .p12 no contiene certificado y llave privada válidos.");
+    }
+
+    if (p12PemCache.size >= MAX_P12_PEM_CACHE_ENTRIES) {
+      const oldestKey = p12PemCache.keys().next().value;
+      if (oldestKey) {
+        p12PemCache.delete(oldestKey);
+      }
+    }
+    const extracted = { certPem, keyPem };
+    p12PemCache.set(cacheKey, extracted);
+    return extracted;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message === "El archivo .p12 no contiene certificado y llave privada válidos."
+    ) {
+      throw error;
+    }
+    throw new Error("No se pudo extraer el certificado .p12 de Apple Wallet.");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 /**
  * Signs `manifest.json` using OpenSSL `smime -sign` producing a detached PKCS#7 DER signature
  * with the Apple WWDR intermediate certificate embedded.

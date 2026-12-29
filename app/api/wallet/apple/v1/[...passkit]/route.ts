@@ -142,17 +142,23 @@ export async function POST(
   }
 
   const admin = createInsForgeAdminClient();
+  const normalizedPushToken = body.pushToken.trim();
   const existing = await admin.database
     .from("wallet_device_registrations")
-    .select("id")
+    .select("id, push_token")
     .eq("wallet_pass_id", pass.id)
     .eq("device_library_identifier", parsed.deviceLibraryIdentifier)
     .maybeSingle();
 
   if (existing.data?.id) {
+    const tokenChanged = existing.data.push_token !== normalizedPushToken;
     await admin.database
       .from("wallet_device_registrations")
-      .update({ push_token: body.pushToken.trim() })
+      .update({
+        push_token: normalizedPushToken,
+        updated_at: new Date().toISOString(),
+        ...(tokenChanged ? { last_apns_accepted_version: 0 } : {}),
+      })
       .eq("id", existing.data.id);
     return new NextResponse(null, { status: 200 });
   }
@@ -162,7 +168,7 @@ export async function POST(
       business_id: pass.business_id,
       wallet_pass_id: pass.id,
       device_library_identifier: parsed.deviceLibraryIdentifier,
-      push_token: body.pushToken.trim(),
+      push_token: normalizedPushToken,
     },
   ]);
 

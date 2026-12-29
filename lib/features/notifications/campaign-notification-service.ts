@@ -546,6 +546,7 @@ export async function processNotificationOutboxEvent(params: {
         businessId,
         loyaltyAccountId: String(notif.loyalty_account_id),
         eventBalanceVersion: Number.MAX_SAFE_INTEGER,
+        platforms: ["GOOGLE"],
         fetchImpl: params.fetchImpl,
       });
       const google = outcomes.find((o) => o.platform === "GOOGLE");

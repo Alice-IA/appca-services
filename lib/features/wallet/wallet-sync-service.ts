@@ -3,6 +3,13 @@ import { PulsoBackendError, normalizeInsForgeError } from "@/lib/insforge/errors
 import { generateOpaqueToken } from "@/lib/security/pin";
 import type { LoyaltyProgramType } from "@/lib/types/domain";
 import {
+  doesPassMatchApnsTopic,
+  getAppleApnsConfig,
+  getAppleApnsReadiness,
+  sendApplePassUpdatePushes,
+  type ApnsTransportFn,
+} from "./apple-apns";
+import {
   deriveStableApplePassAuthToken,
   getAppleWalletConfig,
   getAppleWalletSigningReadiness,
@@ -334,6 +341,49 @@ export async function loadPassRenderContext(params: {
   };
 }
 
+export class OutboxLeaseLostError extends Error {
+  constructor(message = "La reserva (lease) del evento expiró antes de persistir resultados.") {
+    super(message);
+    this.name = "OutboxLeaseLostError";
+  }
+}
+
+async function reevaluateRegistrationAfterMissedConditionalWrite(params: {
+  adminClient: InsForgeClient;
+  walletPassId: string;
+  registrationId: string;
+  targetVersion: number;
+}): Promise<{ needsRetry: boolean; readError: boolean }> {
+  const res = await params.adminClient.database
+    .from("wallet_device_registrations")
+    .select("id, push_token, updated_at, last_apns_accepted_version")
+    .eq("id", params.registrationId)
+    .eq("wallet_pass_id", params.walletPassId)
+    .maybeSingle();
+
+  if (res.error) {
+    return { needsRetry: true, readError: true };
+  }
+
+  // Row no longer exists (e.g., concurrently unregistered by device DELETE /v1/devices/...)
+  if (!res.data) {
+    return { needsRetry: false, readError: false };
+  }
+
+  // Row still exists: if another newer acceptance already reached or exceeded
+  // `targetVersion`, no retry is needed and we must NOT regress the stored version.
+  const currentAcceptedVersion = Number(
+    (res.data as Record<string, unknown>).last_apns_accepted_version ?? 0
+  );
+  if (currentAcceptedVersion >= params.targetVersion) {
+    return { needsRetry: false, readError: false };
+  }
+
+  // Row was concurrently mutated (e.g., rotated push_token or refreshed updated_at)
+  // and still has NOT been accepted by APNs for `targetVersion` -> must retry!
+  return { needsRetry: true, readError: false };
+}
+
 /**
  * Synchronizes Wallet passes strictly from PostgreSQL's `loyalty_accounts` source of truth.
  * Enforces `balance_version` monotonicity so out-of-order events never regress displayed balances.
@@ -343,8 +393,23 @@ export async function syncAccountWallets(params: {
   businessId: string;
   loyaltyAccountId: string;
   eventBalanceVersion: number;
+  env?: Record<string, string | undefined>;
+  platforms?: Array<"GOOGLE" | "APPLE">;
   fetchImpl?: typeof fetch;
+  apnsTransport?: ApnsTransportFn;
+  apnsCaPem?: string;
+  apnsMaxAttempts?: number;
+  apnsRetryBaseDelayMs?: number;
+  apnsTimeoutMs?: number;
+  apnsDeadlineMs?: number;
+  assertLeaseActive?: () => Promise<boolean>;
+  now?: () => number;
 }): Promise<WalletSyncOutcome[]> {
+  const env = params.env ?? process.env;
+  const now = params.now ?? Date.now;
+  const targetPlatforms = new Set<"GOOGLE" | "APPLE">(
+    params.platforms ?? ["GOOGLE", "APPLE"]
+  );
   const outcomes: WalletSyncOutcome[] = [];
   const ctx = await loadPassRenderContext({
     adminClient: params.adminClient,
@@ -353,93 +418,484 @@ export async function syncAccountWallets(params: {
   });
 
   // Always check existing wallet_passes records
-  const { data: passes } = await params.adminClient.database
+  const { data: passes, error: passesErr } = await params.adminClient.database
     .from("wallet_passes")
     .select("id, platform, last_synced_version, external_identifier, serial_number")
     .eq("business_id", params.businessId)
     .eq("loyalty_account_id", params.loyaltyAccountId);
 
+  if (passesErr) {
+    throw new Error("No fue posible consultar los pases Wallet de la cuenta.");
+  }
+
   const googlePass = (passes ?? []).find((p) => p.platform === "GOOGLE");
   const applePass = (passes ?? []).find((p) => p.platform === "APPLE");
 
-  // 1. Google Wallet synchronization
-  const lastGoogleVersion = Number(googlePass?.last_synced_version ?? -1);
-  if (!shouldSyncWalletVersion(ctx.balanceVersion, lastGoogleVersion)) {
-    outcomes.push({
-      platform: "GOOGLE",
-      status: "SKIPPED_STALE",
-      syncedVersion: lastGoogleVersion,
-      reason: `Versión actual (${ctx.balanceVersion}) <= última sincronizada (${lastGoogleVersion}).`,
-    });
-  } else if (!isGoogleWalletConfigured()) {
-    outcomes.push({
-      platform: "GOOGLE",
-      status: "PENDING_CONFIGURATION",
-      reason: "Credenciales de Google Wallet aún no configuradas en Secrets/env.",
-    });
-  } else {
-    const config = getGoogleWalletConfig();
-    const synced = await syncGoogleWalletPass({
-      config,
-      context: ctx,
-      fetchImpl: params.fetchImpl,
-    });
-
-    if (googlePass?.id) {
-      await params.adminClient.database
-        .from("wallet_passes")
-        .update({
-          external_identifier: synced.objectId,
-          status: ctx.active ? "ACTIVE" : "REVOKED",
-          last_synced_version: ctx.balanceVersion,
-          last_synced_at: new Date().toISOString(),
-        })
-        .eq("id", googlePass.id);
-    } else {
-      await params.adminClient.database.from("wallet_passes").insert([
-        {
-          business_id: params.businessId,
-          loyalty_account_id: params.loyaltyAccountId,
+  // 1. Google Wallet synchronization — isolated so a Google failure NEVER blocks Apple APNs
+  if (targetPlatforms.has("GOOGLE")) {
+    try {
+      const lastGoogleVersion = Number(googlePass?.last_synced_version ?? -1);
+      if (!shouldSyncWalletVersion(ctx.balanceVersion, lastGoogleVersion)) {
+        outcomes.push({
           platform: "GOOGLE",
-          external_identifier: synced.objectId,
-          serial_number: ctx.serialNumber,
-          status: ctx.active ? "ACTIVE" : "REVOKED",
-          last_synced_version: ctx.balanceVersion,
-          last_synced_at: new Date().toISOString(),
-        },
-      ]);
-    }
+          status: "SKIPPED_STALE",
+          syncedVersion: lastGoogleVersion,
+          reason: `Versión actual (${ctx.balanceVersion}) <= última sincronizada (${lastGoogleVersion}).`,
+        });
+      } else if (!isGoogleWalletConfigured()) {
+        outcomes.push({
+          platform: "GOOGLE",
+          status: "PENDING_CONFIGURATION",
+          reason: "Credenciales de Google Wallet aún no configuradas en Secrets/env.",
+        });
+      } else {
+        const config = getGoogleWalletConfig();
+        const synced = await syncGoogleWalletPass({
+          config,
+          context: ctx,
+          fetchImpl: params.fetchImpl,
+        });
 
-    outcomes.push({
-      platform: "GOOGLE",
-      status: "SYNCED",
-      externalId: synced.objectId,
-      syncedVersion: ctx.balanceVersion,
-    });
+        const syncedAtIso = new Date(now()).toISOString();
+        if (params.assertLeaseActive && !(await params.assertLeaseActive())) {
+          throw new OutboxLeaseLostError(
+            "Reserva expirada antes de persistir sincronización de Google Wallet."
+          );
+        }
+
+        if (googlePass?.id) {
+          const updRes = await params.adminClient.database
+            .from("wallet_passes")
+            .update({
+              external_identifier: synced.objectId,
+              status: ctx.active ? "ACTIVE" : "REVOKED",
+              last_synced_version: ctx.balanceVersion,
+              last_synced_at: syncedAtIso,
+            })
+            .eq("id", googlePass.id)
+            .lt("last_synced_version", ctx.balanceVersion);
+          if (updRes.error) {
+            throw new Error(
+              "No fue posible guardar el estado sincronizado de Google Wallet."
+            );
+          }
+        } else {
+          const insRes = await params.adminClient.database
+            .from("wallet_passes")
+            .insert([
+              {
+                business_id: params.businessId,
+                loyalty_account_id: params.loyaltyAccountId,
+                platform: "GOOGLE",
+                external_identifier: synced.objectId,
+                serial_number: ctx.serialNumber,
+                status: ctx.active ? "ACTIVE" : "REVOKED",
+                last_synced_version: ctx.balanceVersion,
+                last_synced_at: syncedAtIso,
+              },
+            ]);
+          if (insRes.error) {
+            throw new Error(
+              "No fue posible registrar el pase sincronizado de Google Wallet."
+            );
+          }
+        }
+
+        outcomes.push({
+          platform: "GOOGLE",
+          status: "SYNCED",
+          externalId: synced.objectId,
+          syncedVersion: ctx.balanceVersion,
+        });
+      }
+    } catch (googleErr) {
+      if (googleErr instanceof OutboxLeaseLostError) {
+        throw googleErr;
+      }
+      const msg =
+        googleErr instanceof Error
+          ? googleErr.message.slice(0, 240)
+          : "Error sincronizando Google Wallet.";
+      outcomes.push({
+        platform: "GOOGLE",
+        status: "FAILED",
+        failureCategory: "TRANSIENT",
+        retryableFailure: true,
+        reason: msg,
+      });
+    }
   }
 
-  // 2. Apple Wallet PassKit readiness check (certification pending by user request)
-  const appleReadiness = getAppleWalletSigningReadiness();
-  const lastAppleVersion = Number(applePass?.last_synced_version ?? -1);
-  if (!appleReadiness.ready) {
-    outcomes.push({
-      platform: "APPLE",
-      status: "PENDING_CONFIGURATION",
-      reason:
-        "Certificados de firma de Apple Wallet (.p12 / WWDR) aún no solicitados o configurados.",
-    });
-  } else if (!shouldSyncWalletVersion(ctx.balanceVersion, lastAppleVersion)) {
-    outcomes.push({
-      platform: "APPLE",
-      status: "SKIPPED_STALE",
-      syncedVersion: lastAppleVersion,
-    });
-  } else {
-    outcomes.push({
-      platform: "APPLE",
-      status: "PENDING_CONFIGURATION",
-      reason: "Pendiente verificación de envío APNs HTTP/2 con certificado Apple válido.",
-    });
+  // 2. Apple Wallet PassKit automatic update push via APNs HTTP/2 mTLS
+  // IMPORTANT: Never use pass-level `wallet_passes.last_synced_version` to suppress
+  // APNs pushes across all devices. If Device A downloads the pass while Device B's
+  // APNs push failed, Device B MUST remain eligible for retry via per-device tracking.
+  if (targetPlatforms.has("APPLE")) {
+    if (!applePass?.id) {
+      outcomes.push({
+        platform: "APPLE",
+        status: "NO_REGISTERED_DEVICES",
+        deliveryStage: "NO_DEVICES_REGISTERED",
+        registeredDevicesCount: 0,
+        eligibleDevicesCount: 0,
+        reason: "La cuenta aún no tiene un pase de Apple Wallet emitido.",
+      });
+    } else {
+      const regResp = await params.adminClient.database
+        .from("wallet_device_registrations")
+        .select(
+          "id, device_library_identifier, push_token, updated_at, created_at, last_apns_accepted_version"
+        )
+        .eq("wallet_pass_id", applePass.id);
+
+      if (regResp.error) {
+        outcomes.push({
+          platform: "APPLE",
+          status: "FAILED",
+          deliveryStage: "APNS_FAILED",
+          failureCategory: "TRANSIENT",
+          retryableFailure: true,
+          reason:
+            "No fue posible leer dispositivos Apple Wallet registrados para enviar APNs.",
+        });
+      } else {
+        const registrations = (
+          (regResp.data ?? []) as Array<{
+            id?: unknown;
+            device_library_identifier?: unknown;
+            push_token?: unknown;
+            updated_at?: unknown;
+            created_at?: unknown;
+            last_apns_accepted_version?: unknown;
+          }>
+        )
+          .filter((row) => typeof row.id === "string" && row.id.trim().length > 0)
+          .map((row) => ({
+            id: String(row.id),
+            deviceLibraryIdentifier: String(row.device_library_identifier ?? ""),
+            pushToken: String(row.push_token ?? ""),
+            updatedAt:
+              typeof row.updated_at === "string" ? row.updated_at : null,
+            createdAt:
+              typeof row.created_at === "string" ? row.created_at : null,
+            lastApnsAcceptedVersion: Number(row.last_apns_accepted_version ?? 0),
+          }));
+
+        if (registrations.length === 0) {
+          outcomes.push({
+            platform: "APPLE",
+            status: "NO_REGISTERED_DEVICES",
+            deliveryStage: "NO_DEVICES_REGISTERED",
+            externalId:
+              typeof applePass.external_identifier === "string"
+                ? applePass.external_identifier
+                : undefined,
+            registeredDevicesCount: 0,
+            eligibleDevicesCount: 0,
+            reason:
+              "El pase de Apple Wallet no tiene dispositivos registrados para push.",
+          });
+        } else {
+          // Per-device eligibility: only devices that have not yet had APNs accept
+          // `ctx.balanceVersion` (or newer) need a push.
+          const eligibleRegistrations = registrations.filter((reg) =>
+            shouldSyncWalletVersion(ctx.balanceVersion, reg.lastApnsAcceptedVersion)
+          );
+
+          if (eligibleRegistrations.length === 0) {
+            outcomes.push({
+              platform: "APPLE",
+              status: "SKIPPED_STALE",
+              deliveryStage: "APNS_ACCEPTED",
+              externalId:
+                typeof applePass.external_identifier === "string"
+                  ? applePass.external_identifier
+                  : undefined,
+              syncedVersion: ctx.balanceVersion,
+              registeredDevicesCount: registrations.length,
+              eligibleDevicesCount: 0,
+              reason: `Todos los dispositivos registrados ya recibieron aceptación APNs para la versión ${ctx.balanceVersion}.`,
+            });
+          } else {
+            const apnsReadiness = getAppleApnsReadiness(env);
+            const apnsConfig = getAppleApnsConfig(env);
+
+            if (apnsReadiness.status === "DISABLED") {
+              outcomes.push({
+                platform: "APPLE",
+                status: "DISABLED",
+                deliveryStage: "APNS_DISABLED",
+                failureCategory: "DISABLED",
+                registeredDevicesCount: registrations.length,
+                eligibleDevicesCount: eligibleRegistrations.length,
+                retryableFailure: false,
+                reason:
+                  apnsReadiness.reason ??
+                  "APNs de Apple Wallet está deshabilitado en este entorno.",
+              });
+            } else if (
+              apnsReadiness.status === "INVALID_CONFIGURATION" ||
+              !apnsConfig
+            ) {
+              outcomes.push({
+                platform: "APPLE",
+                status: "INVALID_CONFIGURATION",
+                deliveryStage: "APNS_CONFIGURATION_ERROR",
+                failureCategory: "INVALID_CONFIGURATION",
+                registeredDevicesCount: registrations.length,
+                eligibleDevicesCount: eligibleRegistrations.length,
+                retryableFailure: false,
+                reason:
+                  apnsReadiness.reason ??
+                  "Configuración APNs de Apple Wallet inválida en este entorno.",
+              });
+            } else if (
+              !doesPassMatchApnsTopic(
+                typeof applePass.external_identifier === "string"
+                  ? applePass.external_identifier
+                  : null,
+                apnsConfig.passTypeId
+              )
+            ) {
+              outcomes.push({
+                platform: "APPLE",
+                status: "INVALID_CONFIGURATION",
+                deliveryStage: "APNS_CONFIGURATION_ERROR",
+                failureCategory: "INVALID_CONFIGURATION",
+                externalId:
+                  typeof applePass.external_identifier === "string"
+                    ? applePass.external_identifier
+                    : undefined,
+                registeredDevicesCount: registrations.length,
+                eligibleDevicesCount: eligibleRegistrations.length,
+                retryableFailure: false,
+                reason:
+                  "El Pass Type ID del pase no coincide con el Pass Type ID APNs activo; envío omitido para evitar cruces de entorno.",
+              });
+            } else {
+              const batch = await sendApplePassUpdatePushes({
+                config: apnsConfig,
+                registrations: eligibleRegistrations,
+                maxAttempts: params.apnsMaxAttempts,
+                retryBaseDelayMs: params.apnsRetryBaseDelayMs,
+                timeoutMs: params.apnsTimeoutMs,
+                deadlineMs: params.apnsDeadlineMs,
+                caPem: params.apnsCaPem,
+                transport: params.apnsTransport,
+                now,
+              });
+
+              // Verify outbox lease is STILL active & owned BEFORE persisting any
+              // per-device APNs acceptance updates or invalid-token deletions.
+              const hasDeviceWrites =
+                batch.acceptedRegistrations.length > 0 ||
+                batch.deletableRegistrations.length > 0;
+              if (
+                hasDeviceWrites &&
+                params.assertLeaseActive &&
+                !(await params.assertLeaseActive())
+              ) {
+                throw new OutboxLeaseLostError(
+                  "Reserva expirada antes de persistir resultados APNs en wallet_device_registrations."
+                );
+              }
+
+              let persistenceWriteError: string | null = null;
+              let concurrentRotationPendingCount = 0;
+              const acceptedAtIso = new Date(now()).toISOString();
+
+              // Record per-device APNs acceptance conditionally on the exact token,
+              // revision, AND monotonic version (`last_apns_accepted_version < ctx.balanceVersion`)
+              // so a late acceptance can NEVER regress a newer version.
+              // If 0 rows are affected, re-evaluate the current registration before
+              // allowing the event to complete (catches concurrent token rotation).
+              for (const accepted of batch.acceptedRegistrations) {
+                let updQuery = params.adminClient.database
+                  .from("wallet_device_registrations")
+                  .update({
+                    last_apns_accepted_version: ctx.balanceVersion,
+                    last_apns_accepted_at: acceptedAtIso,
+                  })
+                  .eq("id", accepted.registrationId)
+                  .eq("wallet_pass_id", applePass.id)
+                  .eq("push_token", accepted.attemptedPushToken)
+                  .lt("last_apns_accepted_version", ctx.balanceVersion);
+                if (accepted.attemptedUpdatedAt) {
+                  updQuery = updQuery.eq("updated_at", accepted.attemptedUpdatedAt);
+                }
+                const updRes = await updQuery.select("id");
+                if (updRes.error) {
+                  persistenceWriteError =
+                    "No fue posible persistir el estado de aceptación APNs por dispositivo.";
+                } else {
+                  const affected = Array.isArray(updRes.data) ? updRes.data.length : 0;
+                  if (affected === 0) {
+                    const reeval = await reevaluateRegistrationAfterMissedConditionalWrite({
+                      adminClient: params.adminClient,
+                      walletPassId: String(applePass.id),
+                      registrationId: accepted.registrationId,
+                      targetVersion: ctx.balanceVersion,
+                    });
+                    if (reeval.readError) {
+                      persistenceWriteError =
+                        "No fue posible re-evaluar el registro tras escritura condicional sin filas.";
+                    } else if (reeval.needsRetry) {
+                      concurrentRotationPendingCount += 1;
+                    }
+                  }
+                }
+              }
+
+              // Conditionally delete rejected invalid-token registrations ONLY when the row
+              // still matches the exact push_token and updated_at revision attempted.
+              // If 0 rows are affected, re-evaluate the registration before completing!
+              let removedCount = 0;
+              for (const del of batch.deletableRegistrations) {
+                let delQuery = params.adminClient.database
+                  .from("wallet_device_registrations")
+                  .delete()
+                  .eq("id", del.registrationId)
+                  .eq("wallet_pass_id", applePass.id)
+                  .eq("push_token", del.attemptedPushToken);
+                if (del.attemptedUpdatedAt) {
+                  delQuery = delQuery.eq("updated_at", del.attemptedUpdatedAt);
+                }
+                const delRes = await delQuery.select("id");
+                if (delRes.error) {
+                  persistenceWriteError =
+                    "No fue posible depurar un registro APNs inválido.";
+                } else {
+                  const deletedRows = Array.isArray(delRes.data)
+                    ? delRes.data.length
+                    : 0;
+                  removedCount += deletedRows;
+                  if (deletedRows === 0) {
+                    const reeval = await reevaluateRegistrationAfterMissedConditionalWrite({
+                      adminClient: params.adminClient,
+                      walletPassId: String(applePass.id),
+                      registrationId: del.registrationId,
+                      targetVersion: ctx.balanceVersion,
+                    });
+                    if (reeval.readError) {
+                      persistenceWriteError =
+                        "No fue posible re-evaluar el registro tras borrado condicional sin filas.";
+                    } else if (reeval.needsRetry) {
+                      concurrentRotationPendingCount += 1;
+                    }
+                  }
+                }
+              }
+
+              // IMPORTANT: Do NOT update `wallet_passes.last_synced_version` on APNs 200.
+              // `last_synced_version` advances strictly when Wallet fetches `GET /v1/passes/...`.
+              if (batch.configurationErrorCount > 0) {
+                outcomes.push({
+                  platform: "APPLE",
+                  status: "INVALID_CONFIGURATION",
+                  deliveryStage: "APNS_CONFIGURATION_ERROR",
+                  failureCategory: "INVALID_CONFIGURATION",
+                  externalId: apnsConfig.passTypeId,
+                  registeredDevicesCount: registrations.length,
+                  eligibleDevicesCount: eligibleRegistrations.length,
+                  apnsAcceptedCount: batch.apnsAcceptedCount,
+                  invalidTokensRemovedCount: removedCount,
+                  stale410PreservedCount: batch.stale410PreservedCount,
+                  failedCount: batch.failedCount,
+                  retryableFailure: false,
+                  reason:
+                    batch.configurationErrorSummary ??
+                    "Configuración o credencial APNs inválida para el Pass Type ID.",
+                });
+              } else if (
+                batch.failedCount > 0 ||
+                persistenceWriteError ||
+                concurrentRotationPendingCount > 0
+              ) {
+                outcomes.push({
+                  platform: "APPLE",
+                  status: "FAILED",
+                  deliveryStage: "APNS_FAILED",
+                  failureCategory:
+                    persistenceWriteError ||
+                    concurrentRotationPendingCount > 0 ||
+                    batch.retryableFailure
+                      ? "TRANSIENT"
+                      : "NON_TRANSIENT",
+                  externalId: apnsConfig.passTypeId,
+                  registeredDevicesCount: registrations.length,
+                  eligibleDevicesCount: eligibleRegistrations.length,
+                  apnsAcceptedCount: batch.apnsAcceptedCount,
+                  invalidTokensRemovedCount: removedCount,
+                  stale410PreservedCount: batch.stale410PreservedCount,
+                  failedCount:
+                    batch.failedCount + concurrentRotationPendingCount,
+                  retryableFailure: Boolean(
+                    persistenceWriteError ||
+                      concurrentRotationPendingCount > 0 ||
+                      batch.retryableFailure
+                  ),
+                  reason:
+                    persistenceWriteError ??
+                    (concurrentRotationPendingCount > 0
+                      ? "El token o revisión del dispositivo cambió durante el envío APNs; se requiere reintento para el registro vigente."
+                      : batch.lastErrorSummary ??
+                        "APNs rechazó o no respondió a la notificación de actualización."),
+                });
+              } else if (batch.stale410PreservedCount > 0) {
+                // Device re-registered after Apple's 410 timestamp or 410 lacked a valid
+                // timestamp; keep registration and retry rather than deleting or marking delivered.
+                outcomes.push({
+                  platform: "APPLE",
+                  status: "FAILED",
+                  deliveryStage: "APNS_FAILED",
+                  failureCategory: "TRANSIENT",
+                  externalId: apnsConfig.passTypeId,
+                  registeredDevicesCount: registrations.length,
+                  eligibleDevicesCount: eligibleRegistrations.length,
+                  apnsAcceptedCount: batch.apnsAcceptedCount,
+                  invalidTokensRemovedCount: removedCount,
+                  stale410PreservedCount: batch.stale410PreservedCount,
+                  failedCount: batch.stale410PreservedCount,
+                  retryableFailure: true,
+                  reason:
+                    "APNs devolvió 410 sin timestamp válido o anterior al registro vigente; se conserva el dispositivo para reintento.",
+                });
+              } else if (batch.apnsAcceptedCount > 0) {
+                outcomes.push({
+                  platform: "APPLE",
+                  status: "APNS_ACCEPTED",
+                  deliveryStage: "APNS_ACCEPTED",
+                  externalId: apnsConfig.passTypeId,
+                  registeredDevicesCount: registrations.length,
+                  eligibleDevicesCount: eligibleRegistrations.length,
+                  apnsAcceptedCount: batch.apnsAcceptedCount,
+                  invalidTokensRemovedCount: removedCount,
+                  stale410PreservedCount: 0,
+                  failedCount: 0,
+                  reason:
+                    "APNs aceptó la notificación vacía; pendiente que Apple Wallet descargue el pase actualizado.",
+                });
+              } else {
+                outcomes.push({
+                  platform: "APPLE",
+                  status: "INVALID_TOKENS_REMOVED",
+                  deliveryStage: "NO_DEVICES_REGISTERED",
+                  externalId: apnsConfig.passTypeId,
+                  registeredDevicesCount: registrations.length,
+                  eligibleDevicesCount: eligibleRegistrations.length,
+                  apnsAcceptedCount: 0,
+                  invalidTokensRemovedCount: removedCount,
+                  stale410PreservedCount: 0,
+                  failedCount: 0,
+                  reason:
+                    "Los registros APNs inválidos coincidentes fueron depurados; no quedan dispositivos pendientes para este pase.",
+                });
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   return outcomes;

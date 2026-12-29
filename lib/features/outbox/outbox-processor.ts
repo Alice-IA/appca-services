@@ -103,12 +103,22 @@ export async function processOutboxBatch(params: {
           notificationId: notifId,
         });
       } else if (WALLET_SYNC_EVENT_TYPES.has(event.event_type)) {
-        await syncAccountWallets({
+        // Apple Wallet APNs runs on its dedicated queue (`apple_wallet_push_jobs` /
+        // `/api/wallet/apple/apns/process`); keep the general Outbox strictly on Google Wallet
+        // so existing outbox RPCs, campaigns, and Google Wallet remain completely isolated.
+        const outcomes = await syncAccountWallets({
           adminClient: params.adminClient,
           businessId: event.business_id,
           loyaltyAccountId: event.aggregate_id,
           eventBalanceVersion: Number(event.aggregate_version ?? 0),
+          platforms: ["GOOGLE"],
         });
+        const googleOutcome = outcomes.find((o) => o.platform === "GOOGLE");
+        if (googleOutcome?.status === "FAILED") {
+          throw new Error(
+            googleOutcome.reason ?? "Error sincronizando Google Wallet."
+          );
+        }
       }
 
       await params.adminClient.database.rpc("rpc_complete_outbox_event", {

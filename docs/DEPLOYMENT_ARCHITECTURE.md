@@ -101,9 +101,18 @@ Este repositorio compila y despliega **tres experiencias independientes** para *
   - `APPLE_WALLET_TEAM_ID`
   - `APPLE_WALLET_WEB_SERVICE_URL`
   - `APPLE_WALLET_WWDR_CERT_PEM_BASE64`
+  - `APPLE_WALLET_APNS_ENABLED` (`false` por defecto; activar solo tras verificar el worker y probar en iPhone)
+  - `APPLE_WALLET_APNS_ENVIRONMENT` (`production` | `staging` | `test`)
+  - `APPLE_WALLET_APNS_HOST` (opcional; en workers desplegados restringido a `https://api.push.apple.com`)
+  - `APPLE_WALLET_APNS_CERT_P12_BASE64` (opcional; respaldo al `.p12` de firma)
+  - `APPLE_WALLET_APNS_CERT_PASSWORD` (opcional; respaldo a la contraseña de firma)
+  - `APPLE_WALLET_APNS_CRON_SECRET` (opcional; respaldo a `PULSO_OUTBOX_CRON_SECRET`)
   - `GOOGLE_WALLET_ISSUER_ID`
   - `GOOGLE_WALLET_PRIVATE_KEY`
   - `GOOGLE_WALLET_SERVICE_ACCOUNT_EMAIL`
+- **Workers programados (Dockploy Schedule / Cron HTTP)**:
+  - Cola general Outbox (Google Wallet, campañas, notificaciones): `POST https://<dashboard-host>/api/outbox/process` con header `x-pulso-cron-secret`.
+  - Cola exclusiva Apple Wallet APNs: `POST https://<dashboard-host>/api/wallet/apple/apns/process` con header `x-pulso-cron-secret` (consumiendo `apple_wallet_push_jobs` tras aplicar `docs/migrations/0016_apple_wallet_push_queue.sql`).
 
 ### Dockploy — Appca Scan (`https://scan.appca.app`)
 - **Nombre del servicio**: `Appca Scan`

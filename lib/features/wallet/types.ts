@@ -31,12 +31,46 @@ export interface WalletPassRenderContext {
   active: boolean;
 }
 
+export type WalletDeliveryStage =
+  | "ENQUEUED_ONLY"
+  | "APNS_DISABLED"
+  | "APNS_CONFIGURATION_ERROR"
+  | "APNS_ACCEPTED"
+  | "WALLET_DOWNLOADED"
+  | "NO_DEVICES_REGISTERED"
+  | "APNS_FAILED";
+
+export type WalletFailureCategory =
+  | "DISABLED"
+  | "INVALID_CONFIGURATION"
+  | "TRANSIENT"
+  | "NON_TRANSIENT";
+
 export interface WalletSyncOutcome {
   platform: "GOOGLE" | "APPLE";
-  status: "SYNCED" | "SKIPPED_STALE" | "PENDING_CONFIGURATION" | "FAILED";
+  status:
+    | "SYNCED"
+    | "APNS_ACCEPTED"
+    | "NO_REGISTERED_DEVICES"
+    | "INVALID_TOKENS_REMOVED"
+    | "SKIPPED_STALE"
+    | "SKIPPED_ENVIRONMENT_MISMATCH"
+    | "DISABLED"
+    | "INVALID_CONFIGURATION"
+    | "PENDING_CONFIGURATION"
+    | "FAILED";
+  deliveryStage?: WalletDeliveryStage;
+  failureCategory?: WalletFailureCategory;
   externalId?: string;
   addToWalletUrl?: string;
   syncedVersion?: number;
+  registeredDevicesCount?: number;
+  eligibleDevicesCount?: number;
+  apnsAcceptedCount?: number;
+  invalidTokensRemovedCount?: number;
+  stale410PreservedCount?: number;
+  failedCount?: number;
+  retryableFailure?: boolean;
   reason?: string;
 }
 
