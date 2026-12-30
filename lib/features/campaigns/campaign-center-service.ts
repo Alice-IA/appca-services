@@ -14,7 +14,21 @@ import {
   unwrapSdkResponse,
 } from "@/lib/insforge/errors";
 import { requireBusinessRole } from "@/lib/security/tenant-auth";
+import type { CampaignAudienceType } from "@/lib/types/domain";
 import { uuidSchema } from "@/lib/validation/pulso-schemas";
+
+/**
+ * Valid PostgreSQL values for `public.campaign_audience_type`.
+ * Kept strictly separate from `audience_config.segment`, which holds the real
+ * recipient filter used by `resolveEligibleAudienceCustomers`.
+ */
+export const LEGACY_CAMPAIGN_AUDIENCE_TYPES = [
+  "INACTIVE",
+  "NEAR_REWARD",
+  "MANUAL",
+] as const satisfies readonly CampaignAudienceType[];
+
+const VALID_LEGACY_AUDIENCE_SET = new Set<string>(LEGACY_CAMPAIGN_AUDIENCE_TYPES);
 
 export const CAMPAIGN_TYPES = [
   "ANNOUNCEMENT",
@@ -230,10 +244,97 @@ export async function resolveEligibleAudienceCustomers(params: {
   };
 }
 
-function mapSegmentToLegacyAudienceEnum(segment: AudienceSegment): string {
-  if (segment === "INACTIVE") return "INACTIVE_CUSTOMERS";
+/**
+ * Maps the modern campaign builder segment (`audience_config.segment`) to a valid
+ * value of the legacy PostgreSQL enum `public.campaign_audience_type`
+ * (`INACTIVE` | `NEAR_REWARD` | `MANUAL`).
+ *
+ * IMPORTANT: This value is ONLY for satisfying the legacy DB column constraint;
+ * actual recipient filtering MUST always read `audience_config` (never `audience_type`).
+ */
+export function mapSegmentToLegacyAudienceEnum(
+  segment: AudienceSegment
+): CampaignAudienceType {
+  if (segment === "INACTIVE") return "INACTIVE";
   if (segment === "NEAR_REWARD") return "NEAR_REWARD";
-  return "MANUAL_SELECTION";
+  return "MANUAL";
+}
+
+/**
+ * Normalizes any stored or missing `audience_type` value (e.g. during campaign
+ * duplication) into a guaranteed valid `public.campaign_audience_type` enum value.
+ */
+export function normalizeLegacyCampaignAudienceType(
+  rawAudienceType: unknown,
+  fallbackSegment?: AudienceSegment | null
+): CampaignAudienceType {
+  if (typeof rawAudienceType === "string") {
+    const normalized = rawAudienceType.trim().toUpperCase();
+    if (VALID_LEGACY_AUDIENCE_SET.has(normalized)) {
+      return normalized as CampaignAudienceType;
+    }
+    if (normalized === "INACTIVE_CUSTOMERS") return "INACTIVE";
+    if (normalized === "MANUAL_SELECTION") return "MANUAL";
+  }
+  return mapSegmentToLegacyAudienceEnum(fallbackSegment ?? "MANUAL");
+}
+
+async function cleanupFailedCampaignCreation(params: {
+  adminClient: InsForgeClient;
+  businessId: string;
+  campaignId: string;
+  promotionId?: string | null;
+}): Promise<void> {
+  // Best-effort compensating rollback in reverse dependency order so a failed
+  // creation attempt never leaves an orphan promotion/coupon or a ready outbox event.
+  try {
+    await params.adminClient.database
+      .from("outbox_events")
+      .delete()
+      .eq("business_id", params.businessId)
+      .eq("aggregate_type", "campaign")
+      .eq("aggregate_id", params.campaignId);
+  } catch {
+    // Continue cleanup
+  }
+  try {
+    await params.adminClient.database
+      .from("campaign_recipients")
+      .delete()
+      .eq("business_id", params.businessId)
+      .eq("campaign_id", params.campaignId);
+  } catch {
+    // Continue cleanup
+  }
+  if (params.promotionId) {
+    try {
+      await params.adminClient.database
+        .from("promotion_branches")
+        .delete()
+        .eq("business_id", params.businessId)
+        .eq("promotion_id", params.promotionId);
+    } catch {
+      // Continue cleanup
+    }
+    try {
+      await params.adminClient.database
+        .from("promotions")
+        .delete()
+        .eq("business_id", params.businessId)
+        .eq("id", params.promotionId);
+    } catch {
+      // Continue cleanup
+    }
+  }
+  try {
+    await params.adminClient.database
+      .from("campaigns")
+      .delete()
+      .eq("business_id", params.businessId)
+      .eq("id", params.campaignId);
+  } catch {
+    // Continue cleanup
+  }
 }
 
 export async function createOrLaunchCampaign(params: {
@@ -354,82 +455,124 @@ export async function createOrLaunchCampaign(params: {
 
   const campaignId = String(campaign.id);
 
-  // Persist optional structured promotion/coupon engine rules
+  // Persist optional structured promotion/coupon engine rules and dispatch queue rows.
+  // If ANY downstream write fails, roll back newly created rows so no orphan promotion,
+  // coupon branch assignment, recipient, or dispatchable outbox event remains.
   let promotion: Record<string, unknown> | null = null;
-  if (parsed.promotion) {
-    const promoResp = await params.adminClient.database
-      .from("promotions")
-      .insert([
-        {
-          business_id: parsed.businessId,
-          campaign_id: campaignId,
-          name: parsed.promotion.name,
-          description: parsed.promotion.description ?? null,
-          benefit_type: parsed.promotion.benefitType,
-          benefit_config: parsed.promotion.benefitConfig,
-          eligibility_config: parsed.promotion.eligibilityConfig,
-          starts_at: parsed.promotion.startsAt,
-          expires_at: parsed.promotion.expiresAt,
-          total_limit: parsed.promotion.totalLimit ?? null,
-          per_customer_limit: parsed.promotion.perCustomerLimit,
-          allocation_mode: parsed.promotion.allocationMode,
-          claim_reservation_minutes:
-            parsed.promotion.claimReservationMinutes ?? null,
-          status: isLiveDispatch ? "ACTIVE" : "DRAFT",
-          created_by: params.actorUserId,
-        },
-      ])
-      .select("*")
-      .single();
+  let createdPromotionId: string | null = null;
 
-    promotion = unwrapSdkResponse<Record<string, unknown>>(
-      promoResp,
-      "No se pudo crear la promoción asociada a la campaña.",
-      correlationId
-    );
+  try {
+    if (parsed.promotion) {
+      const promoResp = await params.adminClient.database
+        .from("promotions")
+        .insert([
+          {
+            business_id: parsed.businessId,
+            campaign_id: campaignId,
+            name: parsed.promotion.name,
+            description: parsed.promotion.description ?? null,
+            benefit_type: parsed.promotion.benefitType,
+            benefit_config: parsed.promotion.benefitConfig,
+            eligibility_config: parsed.promotion.eligibilityConfig,
+            starts_at: parsed.promotion.startsAt,
+            expires_at: parsed.promotion.expiresAt,
+            total_limit: parsed.promotion.totalLimit ?? null,
+            per_customer_limit: parsed.promotion.perCustomerLimit,
+            allocation_mode: parsed.promotion.allocationMode,
+            claim_reservation_minutes:
+              parsed.promotion.claimReservationMinutes ?? null,
+            status: isLiveDispatch ? "ACTIVE" : "DRAFT",
+            created_by: params.actorUserId,
+          },
+        ])
+        .select("*")
+        .single();
 
-    if (parsed.promotion.branchIds.length > 0) {
-      await params.adminClient.database.from("promotion_branches").insert(
-        parsed.promotion.branchIds.map((branchId) => ({
-          business_id: parsed.businessId,
-          promotion_id: String(promotion!.id),
-          branch_id: branchId,
-        }))
+      promotion = unwrapSdkResponse<Record<string, unknown>>(
+        promoResp,
+        "No se pudo crear la promoción asociada a la campaña.",
+        correlationId
       );
+      createdPromotionId = String(promotion.id);
+
+      if (parsed.promotion.branchIds.length > 0) {
+        const pbResp = await params.adminClient.database
+          .from("promotion_branches")
+          .insert(
+            parsed.promotion.branchIds.map((branchId) => ({
+              business_id: parsed.businessId,
+              promotion_id: createdPromotionId!,
+              branch_id: branchId,
+            }))
+          );
+        if (pbResp.error) {
+          throw normalizeInsForgeError(
+            pbResp.error,
+            "No se pudieron asociar las sucursales de la promoción.",
+            correlationId
+          );
+        }
+      }
     }
-  }
 
-  // Enqueue campaign recipients & transactional outbox batch event for async dispatch
-  if (isLiveDispatch && audiencePreview.eligibleCustomerIds.length > 0) {
-    await params.adminClient.database.from("campaign_recipients").insert(
-      audiencePreview.eligibleCustomerIds.map((customerId) => ({
-        business_id: parsed.businessId,
-        campaign_id: campaignId,
-        customer_id: customerId,
-        eligibility_status: "ELIGIBLE",
-      }))
-    );
+    // Enqueue campaign recipients & transactional outbox batch event for async dispatch
+    if (isLiveDispatch && audiencePreview.eligibleCustomerIds.length > 0) {
+      const recipientsResp = await params.adminClient.database
+        .from("campaign_recipients")
+        .insert(
+          audiencePreview.eligibleCustomerIds.map((customerId) => ({
+            business_id: parsed.businessId,
+            campaign_id: campaignId,
+            customer_id: customerId,
+            eligibility_status: "ELIGIBLE",
+          }))
+        );
+      if (recipientsResp.error) {
+        throw normalizeInsForgeError(
+          recipientsResp.error,
+          "No se pudieron registrar los destinatarios de la campaña.",
+          correlationId
+        );
+      }
 
-    await params.adminClient.database.from("outbox_events").insert([
-      {
-        business_id: parsed.businessId,
-        event_type: "campaign.dispatch.requested",
-        aggregate_type: "campaign",
-        aggregate_id: campaignId,
-        aggregate_version: 1,
-        correlation_id: correlationId,
-        next_attempt_at:
-          parsed.dispatchMode === "SCHEDULE" && parsed.scheduledAt
-            ? parsed.scheduledAt
-            : nowIso,
-        payload: {
-          campaign_id: campaignId,
-          promotion_id: promotion ? String(promotion.id) : null,
-          channels: parsed.channels,
-          recipient_count: audiencePreview.eligibleCustomerIds.length,
-        },
-      },
-    ]);
+      const outboxResp = await params.adminClient.database
+        .from("outbox_events")
+        .insert([
+          {
+            business_id: parsed.businessId,
+            event_type: "campaign.dispatch.requested",
+            aggregate_type: "campaign",
+            aggregate_id: campaignId,
+            aggregate_version: 1,
+            correlation_id: correlationId,
+            next_attempt_at:
+              parsed.dispatchMode === "SCHEDULE" && parsed.scheduledAt
+                ? parsed.scheduledAt
+                : nowIso,
+            payload: {
+              campaign_id: campaignId,
+              promotion_id: createdPromotionId,
+              channels: parsed.channels,
+              recipient_count: audiencePreview.eligibleCustomerIds.length,
+            },
+          },
+        ]);
+      if (outboxResp.error) {
+        throw normalizeInsForgeError(
+          outboxResp.error,
+          "No se pudo encolar el despacho de la campaña.",
+          correlationId
+        );
+      }
+    }
+  } catch (err) {
+    await cleanupFailedCampaignCreation({
+      adminClient: params.adminClient,
+      businessId: parsed.businessId,
+      campaignId,
+      promotionId: createdPromotionId,
+    });
+    throw err;
   }
 
   await params.adminClient.database.from("audit_logs").insert([
@@ -512,6 +655,9 @@ export async function handleCampaignAction(params: {
       "Campaña origen no encontrada.",
       correlationId
     );
+    const origAudienceCfg = (orig.audience_config as {
+      segment?: AudienceSegment;
+    } | null) ?? null;
     const copyResp = await params.adminClient.database
       .from("campaigns")
       .insert([
@@ -519,7 +665,10 @@ export async function handleCampaignAction(params: {
           business_id: parsed.businessId,
           name: `${String(orig.name)} (Copia)`.slice(0, 120),
           campaign_type: orig.campaign_type ?? "ANNOUNCEMENT",
-          audience_type: orig.audience_type ?? "MANUAL_SELECTION",
+          audience_type: normalizeLegacyCampaignAudienceType(
+            orig.audience_type,
+            origAudienceCfg?.segment ?? null
+          ),
           channel: orig.channel ?? "EMAIL",
           title: orig.title ?? orig.name,
           message: orig.message,
