@@ -109,16 +109,189 @@ export function isPassUnmodifiedSince(
   return Math.floor(updatedMs / 1000) <= Math.floor(sinceMs / 1000);
 }
 
+export interface LatestAppleCampaignMessage {
+  id: string;
+  title: string | null;
+  message: string;
+  updatedAt: string;
+}
+
+/**
+ * Loads the newest non-cancelled Apple Wallet manual campaign/notification message
+ * applicable to each loyalty account from existing `notification_deliveries` and
+ * `notifications` tables (zero schema changes required).
+ *
+ * Uses stable timestamps (`notification_deliveries.created_at` / `notifications.sent_at`)
+ * so PassKit `list_updated_passes` and `If-Modified-Since` invalidate once per campaign
+ * without creating download loops, even when balance and `balance_version` do not change.
+ */
+async function loadLatestAppleCampaignMessagesByAccounts(params: {
+  adminClient: InsForgeClient;
+  accounts: Array<{
+    loyaltyAccountId: string;
+    businessId: string;
+    customerId: string;
+    programId: string;
+  }>;
+}): Promise<Map<string, LatestAppleCampaignMessage>> {
+  const result = new Map<string, LatestAppleCampaignMessage>();
+  const validAccounts = params.accounts.filter(
+    (a) => a.loyaltyAccountId && a.businessId && a.customerId
+  );
+  if (validAccounts.length === 0) return result;
+
+  const uniqueCustomerIds = Array.from(
+    new Set(validAccounts.map((a) => a.customerId))
+  );
+
+  type Candidate = LatestAppleCampaignMessage & {
+    businessId: string;
+    customerId: string;
+    programId: string | null;
+    loyaltyAccountId: string | null;
+  };
+  const candidates: Candidate[] = [];
+
+  // 1. Batch campaign deliveries (`notification_deliveries` + `campaigns`)
+  try {
+    const delResp = await params.adminClient.database
+      .from("notification_deliveries")
+      .select(
+        "id, business_id, customer_id, status, created_at, campaigns(title, message, status, audience_config)"
+      )
+      .eq("channel", "APPLE_WALLET")
+      .in("status", ["PENDING", "ACCEPTED", "DELIVERED"])
+      .in("customer_id", uniqueCustomerIds);
+
+    if (!delResp.error && Array.isArray(delResp.data)) {
+      for (const raw of delResp.data as Array<Record<string, unknown>>) {
+        const rawCamp = Array.isArray(raw.campaigns)
+          ? (raw.campaigns[0] as Record<string, unknown> | undefined)
+          : (raw.campaigns as Record<string, unknown> | null | undefined);
+        if (!rawCamp) continue;
+        if (String(rawCamp.status ?? "") === "CANCELLED") continue;
+        const msg = typeof rawCamp.message === "string" ? rawCamp.message.trim() : "";
+        const updatedAt =
+          typeof raw.created_at === "string" ? raw.created_at : null;
+        if (!msg || !updatedAt || !Number.isFinite(Date.parse(updatedAt))) continue;
+        const audienceConfig =
+          (rawCamp.audience_config as Record<string, unknown> | null | undefined) ??
+          null;
+        const targetProgramId =
+          typeof audienceConfig?.programId === "string" &&
+          audienceConfig.programId.trim()
+            ? audienceConfig.programId.trim()
+            : null;
+        candidates.push({
+          id: String(raw.id ?? ""),
+          businessId: String(raw.business_id ?? ""),
+          customerId: String(raw.customer_id ?? ""),
+          programId: targetProgramId,
+          loyaltyAccountId: null,
+          title:
+            typeof rawCamp.title === "string" && rawCamp.title.trim()
+              ? rawCamp.title.trim()
+              : null,
+          message: msg,
+          updatedAt,
+        });
+      }
+    }
+  } catch {
+    // Table unavailable in minimal unit mocks or transient read issue — never block pass rendering
+  }
+
+  // 2. Direct/recovery notifications (`notifications`)
+  try {
+    const notifResp = await params.adminClient.database
+      .from("notifications")
+      .select(
+        "id, business_id, customer_id, loyalty_account_id, title, message, sent_at, created_at"
+      )
+      .eq("channel", "APPLE_WALLET")
+      .in("status", ["ACCEPTED", "SENT"])
+      .in("customer_id", uniqueCustomerIds);
+
+    if (!notifResp.error && Array.isArray(notifResp.data)) {
+      for (const raw of notifResp.data as Array<Record<string, unknown>>) {
+        const msg = typeof raw.message === "string" ? raw.message.trim() : "";
+        const updatedAt =
+          typeof raw.sent_at === "string" && raw.sent_at.trim()
+            ? raw.sent_at
+            : typeof raw.created_at === "string"
+              ? raw.created_at
+              : null;
+        if (!msg || !updatedAt || !Number.isFinite(Date.parse(updatedAt))) continue;
+        candidates.push({
+          id: String(raw.id ?? ""),
+          businessId: String(raw.business_id ?? ""),
+          customerId: String(raw.customer_id ?? ""),
+          programId: null,
+          loyaltyAccountId:
+            typeof raw.loyalty_account_id === "string" &&
+            raw.loyalty_account_id.trim()
+              ? raw.loyalty_account_id.trim()
+              : null,
+          title:
+            typeof raw.title === "string" && raw.title.trim()
+              ? raw.title.trim()
+              : null,
+          message: msg,
+          updatedAt,
+        });
+      }
+    }
+  } catch {
+    // Table unavailable in minimal unit mocks or transient read issue — never block pass rendering
+  }
+
+  if (candidates.length === 0) return result;
+
+  for (const acc of validAccounts) {
+    let best: LatestAppleCampaignMessage | null = null;
+    let bestMs = -Infinity;
+
+    for (const c of candidates) {
+      if (c.businessId !== acc.businessId || c.customerId !== acc.customerId) {
+        continue;
+      }
+      if (c.loyaltyAccountId && c.loyaltyAccountId !== acc.loyaltyAccountId) {
+        continue;
+      }
+      if (c.programId && c.programId !== acc.programId) {
+        continue;
+      }
+      const ms = Date.parse(c.updatedAt);
+      if (ms > bestMs) {
+        bestMs = ms;
+        best = {
+          id: c.id,
+          title: c.title,
+          message: c.message,
+          updatedAt: c.updatedAt,
+        };
+      }
+    }
+
+    if (best) {
+      result.set(acc.loyaltyAccountId, best);
+    }
+  }
+
+  return result;
+}
+
 /**
  * Resolves the true content-modification timestamp for one or more Apple Wallet passes
  * by combining `wallet_passes.created_at` with the latest mutation timestamp across the
  * rendered source-of-truth entities (`loyalty_accounts`, `card_designs` where `is_current`,
  * `loyalty_programs`, active `loyalty_program_versions`, active `rewards`, `businesses`,
- * and `customers`).
+ * `customers`, and the latest Apple Wallet campaign/notification message for the account).
  *
  * Crucially, this detects published design edits (e.g. `background_color` changes in
- * `card_designs`) without relying on `wallet_passes.updated_at` — avoiding both stale
- * `204`/`304` responses after design edits AND download-triggered `updated_at` loops.
+ * `card_designs`) AND non-balance manual campaign messages without relying on
+ * `wallet_passes.updated_at` — avoiding both stale `204`/`304` responses AND
+ * download-triggered `updated_at` loops.
  */
 export async function resolveApplePassesEffectiveUpdatedAt(params: {
   adminClient: InsForgeClient;
@@ -140,7 +313,7 @@ export async function resolveApplePassesEffectiveUpdatedAt(params: {
     const resp = await params.adminClient.database
       .from("loyalty_accounts")
       .select(
-        "id, updated_at, businesses(updated_at), customers(updated_at), loyalty_programs(updated_at, card_designs(updated_at, is_current), loyalty_program_versions(created_at, effective_until), rewards(updated_at, status))"
+        "id, business_id, customer_id, program_id, updated_at, businesses(updated_at), customers(updated_at), loyalty_programs(updated_at, card_designs(updated_at, is_current), loyalty_program_versions(created_at, effective_until), rewards(updated_at, status))"
       )
       .in("id", uniqueAccountIds);
 
@@ -152,6 +325,23 @@ export async function resolveApplePassesEffectiveUpdatedAt(params: {
       }
     }
   }
+
+  const campaignMessageByAccount = await loadLatestAppleCampaignMessagesByAccounts({
+    adminClient: params.adminClient,
+    accounts: Array.from(accountRowsById.values())
+      .filter(
+        (acc) =>
+          typeof acc.id === "string" &&
+          typeof acc.business_id === "string" &&
+          typeof acc.customer_id === "string"
+      )
+      .map((acc) => ({
+        loyaltyAccountId: String(acc.id),
+        businessId: String(acc.business_id),
+        customerId: String(acc.customer_id),
+        programId: String(acc.program_id ?? ""),
+      })),
+  });
 
   for (const pass of params.passes) {
     const acc = accountRowsById.get(pass.loyaltyAccountId);
@@ -190,6 +380,11 @@ export async function resolveApplePassesEffectiveUpdatedAt(params: {
       );
       for (const reward of activeRewards) {
         sourceTimestamps.push(reward.updated_at);
+      }
+
+      const latestCampaignMsg = campaignMessageByAccount.get(pass.loyaltyAccountId);
+      if (latestCampaignMsg?.updatedAt) {
+        sourceTimestamps.push(latestCampaignMsg.updatedAt);
       }
     }
 
@@ -310,6 +505,18 @@ export async function loadPassRenderContext(params: {
       ? designConfig.terms.trim()
       : null;
 
+  const latestCampaignMessages = await loadLatestAppleCampaignMessagesByAccounts({
+    adminClient,
+    accounts: [
+      {
+        loyaltyAccountId: String(acc.id),
+        businessId,
+        customerId: String(acc.customer_id),
+        programId: String(acc.program_id),
+      },
+    ],
+  });
+
   return {
     businessId,
     businessName: configuredBusinessName ?? biz?.name ?? "Appca",
@@ -338,6 +545,7 @@ export async function loadPassRenderContext(params: {
       extraSections: normalizeDesignExtraSections(designConfig.extraSections),
     },
     active: acc.status === "ACTIVE" && prog?.status === "ACTIVE",
+    latestCampaignMessage: latestCampaignMessages.get(String(acc.id)) ?? null,
   };
 }
 
@@ -431,39 +639,49 @@ export async function syncAccountWallets(params: {
   const googlePass = (passes ?? []).find((p) => p.platform === "GOOGLE");
   const applePass = (passes ?? []).find((p) => p.platform === "APPLE");
 
-  // 1. Google Wallet synchronization — isolated so a Google failure NEVER blocks Apple APNs
+  // 1. Google Wallet synchronization — isolated so a Google failure NEVER blocks Apple APNs.
+  // Background sync NEVER creates a new Google Wallet pass for accounts that have not
+  // explicitly issued one (first issuance happens strictly via `issueGoogleWalletSaveLink`
+  // when the customer clicks "Añadir a Google Wallet").
   if (targetPlatforms.has("GOOGLE")) {
     try {
-      const lastGoogleVersion = Number(googlePass?.last_synced_version ?? -1);
-      if (!shouldSyncWalletVersion(ctx.balanceVersion, lastGoogleVersion)) {
+      if (!googlePass?.id) {
         outcomes.push({
           platform: "GOOGLE",
-          status: "SKIPPED_STALE",
-          syncedVersion: lastGoogleVersion,
-          reason: `Versión actual (${ctx.balanceVersion}) <= última sincronizada (${lastGoogleVersion}).`,
-        });
-      } else if (!isGoogleWalletConfigured()) {
-        outcomes.push({
-          platform: "GOOGLE",
-          status: "PENDING_CONFIGURATION",
-          reason: "Credenciales de Google Wallet aún no configuradas en Secrets/env.",
+          status: "NO_ISSUED_PASS",
+          reason:
+            "La cuenta no tiene un pase de Google Wallet emitido; la sincronización en segundo plano omite la creación de pases nuevos.",
         });
       } else {
-        const config = getGoogleWalletConfig();
-        const synced = await syncGoogleWalletPass({
-          config,
-          context: ctx,
-          fetchImpl: params.fetchImpl,
-        });
+        const lastGoogleVersion = Number(googlePass.last_synced_version ?? -1);
+        if (!shouldSyncWalletVersion(ctx.balanceVersion, lastGoogleVersion)) {
+          outcomes.push({
+            platform: "GOOGLE",
+            status: "SKIPPED_STALE",
+            syncedVersion: lastGoogleVersion,
+            reason: `Versión actual (${ctx.balanceVersion}) <= última sincronizada (${lastGoogleVersion}).`,
+          });
+        } else if (!isGoogleWalletConfigured(env)) {
+          outcomes.push({
+            platform: "GOOGLE",
+            status: "PENDING_CONFIGURATION",
+            reason: "Credenciales de Google Wallet aún no configuradas en Secrets/env.",
+          });
+        } else {
+          const config = getGoogleWalletConfig(env);
+          const synced = await syncGoogleWalletPass({
+            config,
+            context: ctx,
+            fetchImpl: params.fetchImpl,
+          });
 
-        const syncedAtIso = new Date(now()).toISOString();
-        if (params.assertLeaseActive && !(await params.assertLeaseActive())) {
-          throw new OutboxLeaseLostError(
-            "Reserva expirada antes de persistir sincronización de Google Wallet."
-          );
-        }
+          const syncedAtIso = new Date(now()).toISOString();
+          if (params.assertLeaseActive && !(await params.assertLeaseActive())) {
+            throw new OutboxLeaseLostError(
+              "Reserva expirada antes de persistir sincronización de Google Wallet."
+            );
+          }
 
-        if (googlePass?.id) {
           const updRes = await params.adminClient.database
             .from("wallet_passes")
             .update({
@@ -479,34 +697,14 @@ export async function syncAccountWallets(params: {
               "No fue posible guardar el estado sincronizado de Google Wallet."
             );
           }
-        } else {
-          const insRes = await params.adminClient.database
-            .from("wallet_passes")
-            .insert([
-              {
-                business_id: params.businessId,
-                loyalty_account_id: params.loyaltyAccountId,
-                platform: "GOOGLE",
-                external_identifier: synced.objectId,
-                serial_number: ctx.serialNumber,
-                status: ctx.active ? "ACTIVE" : "REVOKED",
-                last_synced_version: ctx.balanceVersion,
-                last_synced_at: syncedAtIso,
-              },
-            ]);
-          if (insRes.error) {
-            throw new Error(
-              "No fue posible registrar el pase sincronizado de Google Wallet."
-            );
-          }
-        }
 
-        outcomes.push({
-          platform: "GOOGLE",
-          status: "SYNCED",
-          externalId: synced.objectId,
-          syncedVersion: ctx.balanceVersion,
-        });
+          outcomes.push({
+            platform: "GOOGLE",
+            status: "SYNCED",
+            externalId: synced.objectId,
+            syncedVersion: ctx.balanceVersion,
+          });
+        }
       }
     } catch (googleErr) {
       if (googleErr instanceof OutboxLeaseLostError) {
@@ -910,6 +1108,7 @@ export async function issueGoogleWalletSaveLink(params: {
   loyaltyAccountId: string;
   qrCardToken: string;
   origins?: string[];
+  env?: Record<string, string | undefined>;
 }): Promise<{
   saveUrl: string;
   addToGoogleWalletUrl: string;
@@ -917,7 +1116,8 @@ export async function issueGoogleWalletSaveLink(params: {
   objectId: string;
   appleStatus: { ready: boolean; missing: string[] };
 }> {
-  if (!isGoogleWalletConfigured()) {
+  const env = params.env ?? process.env;
+  if (!isGoogleWalletConfigured(env)) {
     throw new PulsoBackendError({
       code: "CONFIGURATION_ERROR",
       status: 503,
@@ -926,7 +1126,7 @@ export async function issueGoogleWalletSaveLink(params: {
     });
   }
 
-  const config = getGoogleWalletConfig();
+  const config = getGoogleWalletConfig(env);
   const ctx = await loadPassRenderContext({
     adminClient: params.adminClient,
     businessId: params.businessId,
@@ -980,7 +1180,7 @@ export async function issueGoogleWalletSaveLink(params: {
     addToGoogleWalletUrl: link.url,
     classId: link.classId,
     objectId: link.objectId,
-    appleStatus: getAppleWalletSigningReadiness(),
+    appleStatus: getAppleWalletSigningReadiness(env),
   };
 }
 
@@ -1321,5 +1521,334 @@ export async function buildLatestAppleWalletPass(params: {
     pkpassBuffer: packaged.pkpassBuffer,
     filename: packaged.filename,
     balanceVersion: ctx.balanceVersion,
+  };
+}
+
+export interface AppleCampaignPushResult {
+  outcome:
+    | "APNS_ACCEPTED"
+    | "NO_REGISTERED_DEVICES"
+    | "INVALID_TOKENS_REMOVED"
+    | "DISABLED"
+    | "INVALID_CONFIGURATION"
+    | "FAILED";
+  passTypeId?: string;
+  registeredDevicesCount: number;
+  apnsAcceptedCount: number;
+  invalidTokensRemovedCount: number;
+  failedCount: number;
+  retryableFailure: boolean;
+  reason: string;
+}
+
+/**
+ * Sends Apple Wallet PassKit update pushes (`{}`) for a non-balance manual campaign or
+ * announcement to all registered iOS devices of the customer's active Apple pass(es).
+ *
+ * Isolation guarantees:
+ * - Completely separate from `syncAccountWallets` and `apple_wallet_push_jobs` (never
+ *   alters the working balance APNs flow).
+ * - Bypasses `last_apns_accepted_version` deduplication so a campaign message can update
+ *   the installed pass even when balance and `balance_version` have NOT changed.
+ * - Never mutates `wallet_device_registrations.last_apns_accepted_version` or
+ *   `wallet_passes.last_synced_version`.
+ * - Enforces APNs Pass Type ID topic isolation and conditional invalid-token cleanup.
+ */
+export async function sendAppleWalletCampaignPush(params: {
+  adminClient: InsForgeClient;
+  businessId: string;
+  customerId: string;
+  loyaltyAccountId?: string | null;
+  programId?: string | null;
+  env?: Record<string, string | undefined>;
+  apnsTransport?: ApnsTransportFn;
+  apnsCaPem?: string;
+  apnsMaxAttempts?: number;
+  apnsRetryBaseDelayMs?: number;
+  apnsTimeoutMs?: number;
+  now?: () => number;
+}): Promise<AppleCampaignPushResult> {
+  const env = params.env ?? process.env;
+  const now = params.now ?? Date.now;
+
+  // 1. Check APNs readiness upfront (explicitly distinguishes DISABLED vs INVALID_CONFIGURATION)
+  const apnsReadiness = getAppleApnsReadiness(env);
+  const apnsConfig = getAppleApnsConfig(env);
+
+  if (apnsReadiness.status === "DISABLED") {
+    return {
+      outcome: "DISABLED",
+      registeredDevicesCount: 0,
+      apnsAcceptedCount: 0,
+      invalidTokensRemovedCount: 0,
+      failedCount: 0,
+      retryableFailure: false,
+      reason:
+        apnsReadiness.reason ??
+        "APNs de Apple Wallet está deshabilitado en este entorno.",
+    };
+  }
+
+  if (apnsReadiness.status === "INVALID_CONFIGURATION" || !apnsConfig) {
+    return {
+      outcome: "INVALID_CONFIGURATION",
+      registeredDevicesCount: 0,
+      apnsAcceptedCount: 0,
+      invalidTokensRemovedCount: 0,
+      failedCount: 1,
+      retryableFailure: false,
+      reason:
+        apnsReadiness.reason ??
+        "Configuración APNs de Apple Wallet inválida en este entorno.",
+    };
+  }
+
+  // 2. Resolve target active loyalty account(s) for this customer
+  let targetAccountIds: string[] = [];
+  if (params.loyaltyAccountId) {
+    targetAccountIds = [params.loyaltyAccountId];
+  } else {
+    const accResp = await params.adminClient.database
+      .from("loyalty_accounts")
+      .select("id, program_id, status")
+      .eq("business_id", params.businessId)
+      .eq("customer_id", params.customerId)
+      .eq("status", "ACTIVE");
+
+    if (accResp.error) {
+      return {
+        outcome: "FAILED",
+        passTypeId: apnsConfig.passTypeId,
+        registeredDevicesCount: 0,
+        apnsAcceptedCount: 0,
+        invalidTokensRemovedCount: 0,
+        failedCount: 1,
+        retryableFailure: true,
+        reason: "No fue posible consultar las cuentas activas del cliente.",
+      };
+    }
+
+    targetAccountIds = ((accResp.data ?? []) as Array<Record<string, unknown>>)
+      .filter((row) =>
+        params.programId ? String(row.program_id ?? "") === params.programId : true
+      )
+      .map((row) => String(row.id ?? ""))
+      .filter(Boolean);
+  }
+
+  if (targetAccountIds.length === 0) {
+    return {
+      outcome: "NO_REGISTERED_DEVICES",
+      passTypeId: apnsConfig.passTypeId,
+      registeredDevicesCount: 0,
+      apnsAcceptedCount: 0,
+      invalidTokensRemovedCount: 0,
+      failedCount: 0,
+      retryableFailure: false,
+      reason: "El cliente no tiene una cuenta activa elegible para Apple Wallet.",
+    };
+  }
+
+  // 3. Load active Apple Wallet pass(es) matching the active environment Pass Type ID
+  const passesResp = await params.adminClient.database
+    .from("wallet_passes")
+    .select("id, loyalty_account_id, external_identifier, status")
+    .eq("business_id", params.businessId)
+    .eq("platform", "APPLE")
+    .in("loyalty_account_id", targetAccountIds);
+
+  if (passesResp.error) {
+    return {
+      outcome: "FAILED",
+      passTypeId: apnsConfig.passTypeId,
+      registeredDevicesCount: 0,
+      apnsAcceptedCount: 0,
+      invalidTokensRemovedCount: 0,
+      failedCount: 1,
+      retryableFailure: true,
+      reason: "No fue posible consultar los pases de Apple Wallet del cliente.",
+    };
+  }
+
+  const activePasses = ((passesResp.data ?? []) as Array<Record<string, unknown>>).filter(
+    (p) => typeof p.id === "string" && String(p.status ?? "ACTIVE") === "ACTIVE"
+  );
+
+  if (activePasses.length === 0) {
+    return {
+      outcome: "NO_REGISTERED_DEVICES",
+      passTypeId: apnsConfig.passTypeId,
+      registeredDevicesCount: 0,
+      apnsAcceptedCount: 0,
+      invalidTokensRemovedCount: 0,
+      failedCount: 0,
+      retryableFailure: false,
+      reason: "El cliente aún no tiene un pase de Apple Wallet emitido.",
+    };
+  }
+
+  const topicMatchedPasses = activePasses.filter((p) =>
+    doesPassMatchApnsTopic(
+      typeof p.external_identifier === "string" ? p.external_identifier : null,
+      apnsConfig.passTypeId
+    )
+  );
+
+  if (topicMatchedPasses.length === 0) {
+    return {
+      outcome: "INVALID_CONFIGURATION",
+      passTypeId: apnsConfig.passTypeId,
+      registeredDevicesCount: 0,
+      apnsAcceptedCount: 0,
+      invalidTokensRemovedCount: 0,
+      failedCount: 1,
+      retryableFailure: false,
+      reason:
+        "El Pass Type ID del pase no coincide con el Pass Type ID APNs activo; envío omitido para evitar cruces de entorno.",
+    };
+  }
+
+  const passIds = topicMatchedPasses.map((p) => String(p.id));
+  const regResp = await params.adminClient.database
+    .from("wallet_device_registrations")
+    .select("id, wallet_pass_id, device_library_identifier, push_token, updated_at, created_at")
+    .in("wallet_pass_id", passIds);
+
+  if (regResp.error) {
+    return {
+      outcome: "FAILED",
+      passTypeId: apnsConfig.passTypeId,
+      registeredDevicesCount: 0,
+      apnsAcceptedCount: 0,
+      invalidTokensRemovedCount: 0,
+      failedCount: 1,
+      retryableFailure: true,
+      reason:
+        "No fue posible leer dispositivos Apple Wallet registrados para enviar APNs.",
+    };
+  }
+
+  const passIdByRegistrationId = new Map<string, string>();
+  const registrations = ((regResp.data ?? []) as Array<Record<string, unknown>>)
+    .filter((row) => typeof row.id === "string" && row.id.trim().length > 0)
+    .map((row) => {
+      const regId = String(row.id);
+      if (typeof row.wallet_pass_id === "string") {
+        passIdByRegistrationId.set(regId, row.wallet_pass_id);
+      }
+      return {
+        id: regId,
+        deviceLibraryIdentifier: String(row.device_library_identifier ?? ""),
+        pushToken: String(row.push_token ?? ""),
+        updatedAt: typeof row.updated_at === "string" ? row.updated_at : null,
+        createdAt: typeof row.created_at === "string" ? row.created_at : null,
+      };
+    });
+
+  if (registrations.length === 0) {
+    return {
+      outcome: "NO_REGISTERED_DEVICES",
+      passTypeId: apnsConfig.passTypeId,
+      registeredDevicesCount: 0,
+      apnsAcceptedCount: 0,
+      invalidTokensRemovedCount: 0,
+      failedCount: 0,
+      retryableFailure: false,
+      reason:
+        "Sin dispositivos Apple Wallet registrados para este cliente (pase no instalado o sin registro PassKit).",
+    };
+  }
+
+  // 4. Send empty `{}` PassKit push to ALL registered devices (bypassing balance_version dedupe)
+  const batch = await sendApplePassUpdatePushes({
+    config: apnsConfig,
+    registrations,
+    maxAttempts: params.apnsMaxAttempts,
+    retryBaseDelayMs: params.apnsRetryBaseDelayMs,
+    timeoutMs: params.apnsTimeoutMs,
+    caPem: params.apnsCaPem,
+    transport: params.apnsTransport,
+    now,
+  });
+
+  // 5. Conditionally purge confirmed invalid tokens (never mutates last_apns_accepted_version)
+  let removedCount = 0;
+  for (const del of batch.deletableRegistrations) {
+    const wpId = passIdByRegistrationId.get(del.registrationId);
+    let delQuery = params.adminClient.database
+      .from("wallet_device_registrations")
+      .delete()
+      .eq("id", del.registrationId)
+      .eq("push_token", del.attemptedPushToken);
+    if (wpId) {
+      delQuery = delQuery.eq("wallet_pass_id", wpId);
+    }
+    if (del.attemptedUpdatedAt) {
+      delQuery = delQuery.eq("updated_at", del.attemptedUpdatedAt);
+    }
+    const delRes = await delQuery.select("id");
+    if (!delRes.error && Array.isArray(delRes.data)) {
+      removedCount += delRes.data.length;
+    }
+  }
+
+  if (batch.configurationErrorCount > 0) {
+    return {
+      outcome: "INVALID_CONFIGURATION",
+      passTypeId: apnsConfig.passTypeId,
+      registeredDevicesCount: registrations.length,
+      apnsAcceptedCount: batch.apnsAcceptedCount,
+      invalidTokensRemovedCount: removedCount,
+      failedCount: batch.failedCount,
+      retryableFailure: false,
+      reason:
+        batch.configurationErrorSummary ??
+        "Configuración o credencial APNs inválida para el Pass Type ID.",
+    };
+  }
+
+  if (batch.apnsAcceptedCount > 0) {
+    const partialNote =
+      batch.failedCount > 0
+        ? ` (${batch.failedCount} dispositivo(s) con error APNs)`
+        : "";
+    return {
+      outcome: "APNS_ACCEPTED",
+      passTypeId: apnsConfig.passTypeId,
+      registeredDevicesCount: registrations.length,
+      apnsAcceptedCount: batch.apnsAcceptedCount,
+      invalidTokensRemovedCount: removedCount,
+      failedCount: batch.failedCount,
+      retryableFailure: false,
+      reason: `APNs aceptó la notificación vacía para ${batch.apnsAcceptedCount} dispositivo(s)${partialNote}; pendiente que Apple Wallet descargue el pase actualizado.`,
+    };
+  }
+
+  if (batch.failedCount > 0 || batch.stale410PreservedCount > 0) {
+    return {
+      outcome: "FAILED",
+      passTypeId: apnsConfig.passTypeId,
+      registeredDevicesCount: registrations.length,
+      apnsAcceptedCount: 0,
+      invalidTokensRemovedCount: removedCount,
+      failedCount: batch.failedCount + batch.stale410PreservedCount,
+      retryableFailure:
+        batch.retryableFailure || batch.stale410PreservedCount > 0,
+      reason:
+        batch.lastErrorSummary ??
+        "APNs rechazó o no respondió a la notificación de actualización.",
+    };
+  }
+
+  return {
+    outcome: "INVALID_TOKENS_REMOVED",
+    passTypeId: apnsConfig.passTypeId,
+    registeredDevicesCount: registrations.length,
+    apnsAcceptedCount: 0,
+    invalidTokensRemovedCount: removedCount,
+    failedCount: 0,
+    retryableFailure: false,
+    reason:
+      "Los registros APNs inválidos coincidentes fueron depurados; no quedan dispositivos activos para este pase.",
   };
 }

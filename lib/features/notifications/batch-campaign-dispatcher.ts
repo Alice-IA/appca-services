@@ -5,12 +5,17 @@ import {
   isResendConfigured,
   sendEmailViaResend,
 } from "@/lib/features/notifications/resend-provider";
+import {
+  getAppleApnsReadiness,
+  type ApnsTransportFn,
+} from "@/lib/features/wallet/apple-apns";
 import { isAppleWalletSigningConfigured } from "@/lib/features/wallet/apple-wallet";
 import {
   addGoogleLoyaltyObjectMessage,
   getGoogleWalletConfig,
   isGoogleWalletConfigured,
 } from "@/lib/features/wallet/google-wallet";
+import { sendAppleWalletCampaignPush } from "@/lib/features/wallet/wallet-sync-service";
 import { getPulsoAppEnv } from "@/lib/insforge/env";
 
 export interface BatchCampaignDispatchResult {
@@ -21,6 +26,7 @@ export interface BatchCampaignDispatchResult {
   failed: number;
   skipped: number;
   completedCampaign: boolean;
+  finalCampaignStatus?: "DISPATCHING" | "COMPLETED" | "FAILED";
 }
 
 /**
@@ -28,7 +34,12 @@ export interface BatchCampaignDispatchResult {
  * - Checks cancellation before dispatching.
  * - Revalidates live promotional consent before every send.
  * - Deduplicates deliveries by (campaign_id, customer_id, channel).
- * - Degrades gracefully per channel: unconfigured Apple/Google Wallet NEVER blocks Resend Email.
+ * - Dispatches real provider messages per channel:
+ *   - EMAIL via Resend
+ *   - GOOGLE_WALLET via `loyaltyObject/{id}/addMessage` (`TEXT_AND_NOTIFY`)
+ *   - APPLE_WALLET via PassKit campaign message + APNs empty `{}` push (independent of balance version)
+ * - Degrades gracefully per channel: unconfigured/disabled channels NEVER block other channels
+ *   and NEVER falsely report `ACCEPTED` or `COMPLETED` when all attempts failed.
  */
 export async function processCampaignDispatchOutboxEvent(params: {
   adminClient: InsForgeClient;
@@ -37,13 +48,22 @@ export async function processCampaignDispatchOutboxEvent(params: {
   batchSize?: number;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
+  apnsTransport?: ApnsTransportFn;
+  apnsCaPem?: string;
+  apnsMaxAttempts?: number;
+  apnsRetryBaseDelayMs?: number;
+  apnsTimeoutMs?: number;
+  now?: () => number;
 }): Promise<BatchCampaignDispatchResult> {
   const env = params.env ?? process.env;
+  const now = params.now ?? Date.now;
   const batchSize = Math.min(100, Math.max(1, params.batchSize ?? 50));
 
   const campResp = await params.adminClient.database
     .from("campaigns")
-    .select("id, business_id, name, title, message, status, channel_config, businesses(name)")
+    .select(
+      "id, business_id, name, title, message, status, channel_config, audience_config, businesses(name)"
+    )
     .eq("business_id", params.businessId)
     .eq("id", params.campaignId)
     .maybeSingle();
@@ -80,6 +100,14 @@ export async function processCampaignDispatchOutboxEvent(params: {
     googleWallet?: boolean;
     appleWallet?: boolean;
   } | null) ?? { email: true, googleWallet: false, appleWallet: false };
+  const audienceConfig = (camp.audience_config as {
+    programId?: string | null;
+  } | null) ?? null;
+  const targetProgramId =
+    typeof audienceConfig?.programId === "string" &&
+    audienceConfig.programId.trim()
+      ? audienceConfig.programId.trim()
+      : null;
 
   const requestedChannels: Array<"EMAIL" | "GOOGLE_WALLET" | "APPLE_WALLET"> = [];
   if (channelConfig.email) requestedChannels.push("EMAIL");
@@ -87,30 +115,40 @@ export async function processCampaignDispatchOutboxEvent(params: {
   if (channelConfig.appleWallet) requestedChannels.push("APPLE_WALLET");
   if (requestedChannels.length === 0) requestedChannels.push("EMAIL");
 
-  const [recipientsResp, existingDeliveriesResp, consentsResp, accountsResp] =
-    await Promise.all([
-      params.adminClient.database
-        .from("campaign_recipients")
-        .select("customer_id, customers(id, full_name, email, status)")
-        .eq("business_id", params.businessId)
-        .eq("campaign_id", params.campaignId)
-        .eq("eligibility_status", "ELIGIBLE"),
-      params.adminClient.database
-        .from("notification_deliveries")
-        .select("customer_id, channel")
-        .eq("business_id", params.businessId)
-        .eq("campaign_id", params.campaignId),
-      params.adminClient.database
-        .from("customer_consents")
-        .select("customer_id, consent_status")
-        .eq("business_id", params.businessId)
-        .eq("purpose", "PROMOTIONAL"),
-      params.adminClient.database
-        .from("loyalty_accounts")
-        .select("id, customer_id")
-        .eq("business_id", params.businessId)
-        .eq("status", "ACTIVE"),
-    ]);
+  const [
+    recipientsResp,
+    existingDeliveriesResp,
+    consentsResp,
+    accountsResp,
+    googlePassesResp,
+  ] = await Promise.all([
+    params.adminClient.database
+      .from("campaign_recipients")
+      .select("customer_id, customers(id, full_name, email, status)")
+      .eq("business_id", params.businessId)
+      .eq("campaign_id", params.campaignId)
+      .eq("eligibility_status", "ELIGIBLE"),
+    params.adminClient.database
+      .from("notification_deliveries")
+      .select("customer_id, channel, status")
+      .eq("business_id", params.businessId)
+      .eq("campaign_id", params.campaignId),
+    params.adminClient.database
+      .from("customer_consents")
+      .select("customer_id, channel, purpose, consent_status")
+      .eq("business_id", params.businessId),
+    params.adminClient.database
+      .from("loyalty_accounts")
+      .select("id, customer_id, program_id")
+      .eq("business_id", params.businessId)
+      .eq("status", "ACTIVE"),
+    params.adminClient.database
+      .from("wallet_passes")
+      .select("loyalty_account_id, platform, status")
+      .eq("business_id", params.businessId)
+      .eq("platform", "GOOGLE")
+      .eq("status", "ACTIVE"),
+  ]);
 
   const alreadySent = new Set<string>(
     ((existingDeliveriesResp.data ?? []) as Array<{ customer_id: string; channel: string }>).map(
@@ -118,24 +156,74 @@ export async function processCampaignDispatchOutboxEvent(params: {
     )
   );
 
-  // Live pre-send promotional consent revocation check
-  const revokedSet = new Set<string>();
+  // Live pre-send explicit per-channel promotional consent check (no cross-channel fallback)
+  const channelPromoConsent = new Map<string, string>();
+  const channelOperationalConsent = new Map<string, string>();
   for (const c of (consentsResp.data ?? []) as Array<{
     customer_id: string;
+    channel?: string;
+    purpose?: string;
     consent_status: string;
   }>) {
-    if (c.consent_status === "REVOKED") revokedSet.add(c.customer_id);
+    if (!c.channel) continue;
+    const purpose = c.purpose ?? "PROMOTIONAL";
+    if (purpose === "PROMOTIONAL") {
+      channelPromoConsent.set(`${c.customer_id}:${c.channel}`, c.consent_status);
+    } else if (purpose === "OPERATIONAL") {
+      channelOperationalConsent.set(`${c.customer_id}:${c.channel}`, c.consent_status);
+    }
   }
 
-  const accountByCustomer = new Map<string, string>();
+  const hasChannelPromotionalConsent = (
+    customerId: string,
+    channel: "EMAIL" | "GOOGLE_WALLET" | "APPLE_WALLET"
+  ): boolean => {
+    const explicit = channelPromoConsent.get(`${customerId}:${channel}`);
+    if (explicit !== "GRANTED") {
+      return false;
+    }
+
+    if (channel === "GOOGLE_WALLET" || channel === "APPLE_WALLET") {
+      const operational = channelOperationalConsent.get(`${customerId}:${channel}`);
+      if (operational === "REVOKED") return false;
+    }
+    return true;
+  };
+
+  const activeGooglePassAccountIds = new Set<string>(
+    ((googlePassesResp.data ?? []) as Array<{ loyalty_account_id?: string }>)
+      .map((p) => String(p.loyalty_account_id ?? ""))
+      .filter(Boolean)
+  );
+  const googlePassesChecked = !googlePassesResp.error;
+
+  const accountsByCustomer = new Map<
+    string,
+    Array<{ id: string; programId: string | null }>
+  >();
   for (const acc of (accountsResp.data ?? []) as Array<{
     id: string;
     customer_id: string;
+    program_id?: string | null;
   }>) {
-    if (!accountByCustomer.has(acc.customer_id)) {
-      accountByCustomer.set(acc.customer_id, acc.id);
-    }
+    const list = accountsByCustomer.get(acc.customer_id) ?? [];
+    list.push({ id: acc.id, programId: acc.program_id ?? null });
+    accountsByCustomer.set(acc.customer_id, list);
   }
+
+  const resolveGoogleAccountIdForCustomer = (customerId: string): string | null => {
+    const list = (accountsByCustomer.get(customerId) ?? []).filter((acc) =>
+      targetProgramId ? acc.programId === targetProgramId : true
+    );
+    if (list.length === 0) return null;
+    if (googlePassesChecked) {
+      const withGooglePass = list.find((acc) =>
+        activeGooglePassAccountIds.has(acc.id)
+      );
+      return withGooglePass?.id ?? null;
+    }
+    return list[0]?.id ?? null;
+  };
 
   const allRecipients = ((recipientsResp.data ?? []) as unknown as Array<{
     customer_id: string;
@@ -168,25 +256,26 @@ export async function processCampaignDispatchOutboxEvent(params: {
 
   const emailReady = isResendConfigured(env);
   const googleReady = isGoogleWalletConfigured(env);
-  const appleReady = isAppleWalletSigningConfigured(env);
+  const appleSigningReady = isAppleWalletSigningConfigured(env);
+  const appleApnsReadiness = getAppleApnsReadiness(env);
 
   let accepted = 0;
   let failed = 0;
   let skipped = 0;
-  const nowIso = new Date().toISOString();
+  const nowIso = new Date(now()).toISOString();
   const title = String(camp.title ?? camp.name ?? "Promoción");
   const message = String(camp.message ?? "");
 
   for (const rec of currentBatch) {
     const customer = rec.customers;
     const customerId = rec.customer_id;
-    const consentRevoked = revokedSet.has(customerId);
     const customerInactive = customer && customer.status !== "ACTIVE";
 
     for (const channel of requestedChannels) {
       if (alreadySent.has(`${customerId}:${channel}`)) continue;
 
-      if (consentRevoked || customerInactive) {
+      const consentAllowed = hasChannelPromotionalConsent(customerId, channel);
+      if (!consentAllowed || customerInactive) {
         skipped += 1;
         await params.adminClient.database.from("notification_deliveries").insert([
           {
@@ -196,9 +285,9 @@ export async function processCampaignDispatchOutboxEvent(params: {
             channel,
             status: "SKIPPED",
             attempts: 0,
-            last_error: consentRevoked
-              ? "Consentimiento promocional revocado antes del envío."
-              : "Cliente inactivo o bloqueado.",
+            last_error: customerInactive
+              ? "Cliente inactivo o bloqueado."
+              : `El cliente no ha otorgado consentimiento PROMOTIONAL explícito en ${channel}.`,
           },
         ]);
         continue;
@@ -271,7 +360,7 @@ export async function processCampaignDispatchOutboxEvent(params: {
           ]);
         }
       } else if (channel === "GOOGLE_WALLET") {
-        const loyaltyAccountId = accountByCustomer.get(customerId);
+        const loyaltyAccountId = resolveGoogleAccountIdForCustomer(customerId);
         if (!googleReady || !loyaltyAccountId) {
           skipped += 1;
           await params.adminClient.database.from("notification_deliveries").insert([
@@ -284,7 +373,7 @@ export async function processCampaignDispatchOutboxEvent(params: {
               attempts: 0,
               last_error: !googleReady
                 ? "Google Wallet no está configurado en el servidor."
-                : "Cliente sin cuenta de fidelización activa.",
+                : "Cliente sin pase de Google Wallet emitido.",
             },
           ]);
           continue;
@@ -330,26 +419,150 @@ export async function processCampaignDispatchOutboxEvent(params: {
           ]);
         }
       } else if (channel === "APPLE_WALLET") {
-        skipped += 1;
-        await params.adminClient.database.from("notification_deliveries").insert([
-          {
-            business_id: params.businessId,
-            campaign_id: params.campaignId,
-            customer_id: customerId,
-            channel,
+        if (!appleSigningReady) {
+          skipped += 1;
+          await params.adminClient.database.from("notification_deliveries").insert([
+            {
+              business_id: params.businessId,
+              campaign_id: params.campaignId,
+              customer_id: customerId,
+              channel,
+              status: "SKIPPED",
+              attempts: 0,
+              last_error:
+                "Apple Wallet PassKit pendiente de certificado Apple Developer (.p12 / WWDR).",
+            },
+          ]);
+          continue;
+        }
+
+        if (appleApnsReadiness.status === "DISABLED") {
+          skipped += 1;
+          await params.adminClient.database.from("notification_deliveries").insert([
+            {
+              business_id: params.businessId,
+              campaign_id: params.campaignId,
+              customer_id: customerId,
+              channel,
+              status: "SKIPPED",
+              attempts: 0,
+              last_error:
+                appleApnsReadiness.reason ??
+                "APNs de Apple Wallet está deshabilitado en este entorno.",
+            },
+          ]);
+          continue;
+        }
+
+        if (appleApnsReadiness.status === "INVALID_CONFIGURATION") {
+          failed += 1;
+          await params.adminClient.database.from("notification_deliveries").insert([
+            {
+              business_id: params.businessId,
+              campaign_id: params.campaignId,
+              customer_id: customerId,
+              channel,
+              status: "FAILED",
+              attempts: 1,
+              last_error:
+                appleApnsReadiness.reason ??
+                "Configuración APNs de Apple Wallet inválida en este entorno.",
+            },
+          ]);
+          continue;
+        }
+
+        // Persist delivery as PENDING BEFORE sending APNs so that if iPhone immediately
+        // wakes up and fetches `/v1/passes/...`, the new campaign message is already readable.
+        const pendingInsert = await params.adminClient.database
+          .from("notification_deliveries")
+          .insert([
+            {
+              business_id: params.businessId,
+              campaign_id: params.campaignId,
+              customer_id: customerId,
+              channel,
+              status: "PENDING",
+              attempts: 1,
+            },
+          ])
+          .select("id")
+          .single();
+
+        const deliveryId =
+          pendingInsert.data &&
+          typeof (pendingInsert.data as { id?: unknown }).id === "string"
+            ? String((pendingInsert.data as { id: string }).id)
+            : null;
+
+        const pushRes = await sendAppleWalletCampaignPush({
+          adminClient: params.adminClient,
+          businessId: params.businessId,
+          customerId,
+          programId: targetProgramId,
+          env,
+          apnsTransport: params.apnsTransport,
+          apnsCaPem: params.apnsCaPem,
+          apnsMaxAttempts: params.apnsMaxAttempts,
+          apnsRetryBaseDelayMs: params.apnsRetryBaseDelayMs,
+          apnsTimeoutMs: params.apnsTimeoutMs,
+          now,
+        });
+
+        const updateDelivery = async (patch: Record<string, unknown>) => {
+          if (deliveryId) {
+            await params.adminClient.database
+              .from("notification_deliveries")
+              .update(patch)
+              .eq("id", deliveryId);
+          } else {
+            await params.adminClient.database.from("notification_deliveries").insert([
+              {
+                business_id: params.businessId,
+                campaign_id: params.campaignId,
+                customer_id: customerId,
+                channel,
+                ...patch,
+              },
+            ]);
+          }
+        };
+
+        if (pushRes.outcome === "APNS_ACCEPTED") {
+          accepted += 1;
+          await updateDelivery({
+            status: "ACCEPTED",
+            attempts: 1,
+            provider_reference: `apns:${pushRes.passTypeId ?? "pass"}:${pushRes.apnsAcceptedCount}dev`,
+            accepted_at: new Date(now()).toISOString(),
+            last_error: null,
+          });
+        } else if (
+          pushRes.outcome === "NO_REGISTERED_DEVICES" ||
+          pushRes.outcome === "INVALID_TOKENS_REMOVED" ||
+          pushRes.outcome === "DISABLED"
+        ) {
+          skipped += 1;
+          await updateDelivery({
             status: "SKIPPED",
             attempts: 0,
-            last_error: appleReady
-              ? "Actualización Apple PassKit en espera de dispositivos registrados (APNs)."
-              : "Apple Wallet PassKit pendiente de certificado Apple Developer (.p12 / WWDR).",
-          },
-        ]);
+            last_error: pushRes.reason.slice(0, 300),
+          });
+        } else {
+          failed += 1;
+          await updateDelivery({
+            status: "FAILED",
+            attempts: 1,
+            last_error: pushRes.reason.slice(0, 300),
+          });
+        }
       }
     }
   }
 
   const remainingRecipients = pendingRecipients.length - currentBatch.length;
   let completedCampaign = false;
+  let finalCampaignStatus: "DISPATCHING" | "COMPLETED" | "FAILED" = "DISPATCHING";
 
   if (remainingRecipients > 0) {
     // Re-enqueue continuation batch so large campaigns never block a single HTTP request
@@ -368,11 +581,32 @@ export async function processCampaignDispatchOutboxEvent(params: {
     ]);
   } else {
     completedCampaign = true;
+    const allDeliveriesResp = await params.adminClient.database
+      .from("notification_deliveries")
+      .select("status")
+      .eq("business_id", params.businessId)
+      .eq("campaign_id", params.campaignId);
+
+    const statuses = ((allDeliveriesResp.data ?? []) as Array<{ status?: string }>).map(
+      (r) => String(r.status ?? "")
+    );
+    const totalAccepted =
+      statuses.length > 0
+        ? statuses.filter((s) => s === "ACCEPTED" || s === "DELIVERED").length
+        : accepted;
+    const totalFailed =
+      statuses.length > 0
+        ? statuses.filter((s) => s === "FAILED").length
+        : failed;
+
+    finalCampaignStatus =
+      totalAccepted === 0 && totalFailed > 0 ? "FAILED" : "COMPLETED";
+
     await params.adminClient.database
       .from("campaigns")
       .update({
-        status: "COMPLETED",
-        completed_at: nowIso,
+        status: finalCampaignStatus,
+        completed_at: new Date(now()).toISOString(),
       })
       .eq("business_id", params.businessId)
       .eq("id", params.campaignId);
@@ -386,5 +620,6 @@ export async function processCampaignDispatchOutboxEvent(params: {
     failed,
     skipped,
     completedCampaign,
+    finalCampaignStatus,
   };
 }

@@ -29,6 +29,12 @@ export interface WalletPassRenderContext {
     extraSections?: Array<{ title: string; content: string }>;
   };
   active: boolean;
+  latestCampaignMessage?: {
+    id: string;
+    title: string | null;
+    message: string;
+    updatedAt: string;
+  } | null;
 }
 
 export type WalletDeliveryStage =
@@ -50,6 +56,7 @@ export interface WalletSyncOutcome {
   platform: "GOOGLE" | "APPLE";
   status:
     | "SYNCED"
+    | "NO_ISSUED_PASS"
     | "APNS_ACCEPTED"
     | "NO_REGISTERED_DEVICES"
     | "INVALID_TOKENS_REMOVED"

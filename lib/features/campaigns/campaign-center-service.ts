@@ -106,7 +106,8 @@ export const upsertAutomationSchema = z.object({
 });
 
 /**
- * Resolves eligible customers strictly excluding customers who revoked promotional consent.
+ * Resolves eligible customers strictly requiring explicit PROMOTIONAL consent
+ * for at least one requested campaign channel (no cross-channel fallback).
  */
 export async function resolveEligibleAudienceCustomers(params: {
   adminClient: InsForgeClient;
@@ -114,11 +115,26 @@ export async function resolveEligibleAudienceCustomers(params: {
   segment: AudienceSegment;
   programId?: string | null;
   manualCustomerIds?: string[];
+  channels?: {
+    email?: boolean;
+    googleWallet?: boolean;
+    appleWallet?: boolean;
+  };
 }): Promise<{
   totalMatched: number;
   eligibleCustomerIds: string[];
   excludedNoConsent: number;
 }> {
+  const targetChannels: Array<"EMAIL" | "GOOGLE_WALLET" | "APPLE_WALLET"> = [];
+  if (params.channels) {
+    if (params.channels.email) targetChannels.push("EMAIL");
+    if (params.channels.googleWallet) targetChannels.push("GOOGLE_WALLET");
+    if (params.channels.appleWallet) targetChannels.push("APPLE_WALLET");
+    if (targetChannels.length === 0) targetChannels.push("EMAIL");
+  } else {
+    targetChannels.push("EMAIL", "GOOGLE_WALLET", "APPLE_WALLET");
+  }
+
   const [custResp, consentsResp, accountsResp] = await Promise.all([
     params.adminClient.database
       .from("customers")
@@ -148,21 +164,24 @@ export async function resolveEligibleAudienceCustomers(params: {
     lifetime_earned: number;
   }>;
 
-  // Build promotional consent map: revoked explicitly excludes customer
-  const revokedPromotional = new Set<string>();
-  const grantedPromotional = new Set<string>();
+  // Build explicit per-channel promotional consent map (no cross-channel fallback)
+  const promoStatusByCustomerChannel = new Map<string, string>();
   for (const row of (consentsResp.data ?? []) as Array<{
     customer_id: string;
+    channel?: string;
     consent_status: string;
   }>) {
-    if (row.consent_status === "REVOKED") revokedPromotional.add(row.customer_id);
-    if (row.consent_status === "GRANTED") grantedPromotional.add(row.customer_id);
+    if (!row.channel) continue;
+    promoStatusByCustomerChannel.set(
+      `${row.customer_id}:${row.channel}`,
+      row.consent_status
+    );
   }
 
   let matchedIds = activeCustomers.map((c) => c.id);
 
-  if (params.segment === "MANUAL" && params.manualCustomerIds) {
-    const allowed = new Set(params.manualCustomerIds);
+  if (params.segment === "MANUAL") {
+    const allowed = new Set(params.manualCustomerIds ?? []);
     matchedIds = matchedIds.filter((id) => allowed.has(id));
   } else if (params.segment === "PROGRAM" && params.programId) {
     const inProgram = new Set(
@@ -197,9 +216,11 @@ export async function resolveEligibleAudienceCustomers(params: {
     matchedIds = matchedIds.filter((id) => gold.has(id));
   }
 
-  // Strictly enforce promotional consent (must not be revoked, and must have at least one granted or default opt-in)
-  const eligibleCustomerIds = matchedIds.filter(
-    (id) => !revokedPromotional.has(id) && (grantedPromotional.size === 0 || grantedPromotional.has(id))
+  // Strictly require explicit PROMOTIONAL = GRANTED for at least one requested channel
+  const eligibleCustomerIds = matchedIds.filter((id) =>
+    targetChannels.some(
+      (ch) => promoStatusByCustomerChannel.get(`${id}:${ch}`) === "GRANTED"
+    )
   );
 
   return {
@@ -276,13 +297,6 @@ export async function createOrLaunchCampaign(params: {
       ? "GOOGLE_WALLET"
       : "APPLE_WALLET";
 
-  const status =
-    parsed.dispatchMode === "DRAFT"
-      ? "DRAFT"
-      : parsed.dispatchMode === "SCHEDULE"
-        ? "SCHEDULED"
-        : "DISPATCHING";
-
   const nowIso = new Date().toISOString();
   const audiencePreview = await resolveEligibleAudienceCustomers({
     adminClient: params.adminClient,
@@ -290,7 +304,17 @@ export async function createOrLaunchCampaign(params: {
     segment: parsed.audience.segment,
     programId: parsed.audience.programId,
     manualCustomerIds: parsed.audience.manualCustomerIds,
+    channels: parsed.channels,
   });
+
+  const status =
+    parsed.dispatchMode === "DRAFT"
+      ? "DRAFT"
+      : parsed.dispatchMode === "SCHEDULE"
+        ? "SCHEDULED"
+        : audiencePreview.eligibleCustomerIds.length > 0
+          ? "DISPATCHING"
+          : "COMPLETED";
 
   const campResp = await params.adminClient.database
     .from("campaigns")
@@ -316,6 +340,7 @@ export async function createOrLaunchCampaign(params: {
         scheduled_at:
           parsed.dispatchMode === "SCHEDULE" ? parsed.scheduledAt ?? nowIso : null,
         started_at: parsed.dispatchMode === "SEND_NOW" ? nowIso : null,
+        completed_at: status === "COMPLETED" ? nowIso : null,
       },
     ])
     .select("*")
@@ -534,14 +559,66 @@ export async function handleCampaignAction(params: {
   });
 
   const nowIso = new Date().toISOString();
+  const draftResp = await params.adminClient.database
+    .from("campaigns")
+    .select("*")
+    .eq("business_id", parsed.businessId)
+    .eq("id", parsed.campaignId)
+    .eq("status", "DRAFT")
+    .single();
+
+  const draftCampaign = unwrapSdkResponse<Record<string, unknown>>(
+    draftResp,
+    "Solo pueden enviarse campañas en estado borrador.",
+    correlationId
+  );
+
+  const audienceCfg = (draftCampaign.audience_config as {
+    segment?: AudienceSegment;
+    programId?: string | null;
+    manualCustomerIds?: string[];
+  } | null) ?? { segment: "ALL" as AudienceSegment };
+  const channelCfg = (draftCampaign.channel_config as {
+    email?: boolean;
+    googleWallet?: boolean;
+    appleWallet?: boolean;
+  } | null) ?? { email: true, googleWallet: false, appleWallet: false };
+
+  const audiencePreview = await resolveEligibleAudienceCustomers({
+    adminClient: params.adminClient,
+    businessId: parsed.businessId,
+    segment: audienceCfg.segment ?? "ALL",
+    programId: audienceCfg.programId ?? null,
+    manualCustomerIds: audienceCfg.manualCustomerIds,
+    channels: channelCfg,
+  });
+
+  const nextStatus =
+    audiencePreview.eligibleCustomerIds.length > 0 ? "DISPATCHING" : "COMPLETED";
+
   const launchResp = await params.adminClient.database
     .from("campaigns")
-    .update({ status: "DISPATCHING", started_at: nowIso })
+    .update({
+      status: nextStatus,
+      started_at: nowIso,
+      completed_at: nextStatus === "COMPLETED" ? nowIso : null,
+      audience_snapshot: {
+        segment: audienceCfg.segment ?? "ALL",
+        eligible_count: audiencePreview.eligibleCustomerIds.length,
+        excluded_no_consent: audiencePreview.excludedNoConsent,
+      },
+    })
     .eq("business_id", parsed.businessId)
     .eq("id", parsed.campaignId)
     .eq("status", "DRAFT")
     .select("*")
     .single();
+
+  const launchedCampaign = unwrapSdkResponse<Record<string, unknown>>(
+    launchResp,
+    "Solo pueden enviarse campañas en estado borrador.",
+    correlationId
+  );
 
   await params.adminClient.database
     .from("promotions")
@@ -550,11 +627,35 @@ export async function handleCampaignAction(params: {
     .eq("campaign_id", parsed.campaignId)
     .eq("status", "DRAFT");
 
-  return unwrapSdkResponse<Record<string, unknown>>(
-    launchResp,
-    "Solo pueden enviarse campañas en estado borrador.",
-    correlationId
-  );
+  if (audiencePreview.eligibleCustomerIds.length > 0) {
+    await params.adminClient.database.from("campaign_recipients").insert(
+      audiencePreview.eligibleCustomerIds.map((customerId) => ({
+        business_id: parsed.businessId,
+        campaign_id: parsed.campaignId,
+        customer_id: customerId,
+        eligibility_status: "ELIGIBLE",
+      }))
+    );
+
+    await params.adminClient.database.from("outbox_events").insert([
+      {
+        business_id: parsed.businessId,
+        event_type: "campaign.dispatch.requested",
+        aggregate_type: "campaign",
+        aggregate_id: parsed.campaignId,
+        aggregate_version: 1,
+        correlation_id: correlationId,
+        next_attempt_at: nowIso,
+        payload: {
+          campaign_id: parsed.campaignId,
+          channels: channelCfg,
+          recipient_count: audiencePreview.eligibleCustomerIds.length,
+        },
+      },
+    ]);
+  }
+
+  return launchedCampaign;
 }
 
 export async function getNotificationCenterData(params: {

@@ -120,6 +120,23 @@ export interface NotificationCenterProps {
   backendConfigured: boolean;
 }
 
+const CAMPAIGN_STATUS_LABELS: Record<string, string> = {
+  DRAFT: "Borrador",
+  SCHEDULED: "Programada",
+  DISPATCHING: "En cola / Despachando",
+  COMPLETED: "Finalizada",
+  FAILED: "Fallida",
+  CANCELLED: "Cancelada",
+};
+
+const DELIVERY_STATUS_LABELS: Record<string, string> = {
+  PENDING: "Encolado",
+  ACCEPTED: "Aceptado por proveedor",
+  DELIVERED: "Entregado",
+  FAILED: "Fallido",
+  SKIPPED: "Omitido",
+};
+
 const INPUT_CLASS =
   "w-full rounded-[8px] border border-[#18181f]/14 bg-white px-3 py-2 text-[13px] text-[#17171d] placeholder:text-[#17171d]/35 focus:border-[#d94f26] focus:outline-none focus:ring-2 focus:ring-[#d94f26]/15";
 
@@ -463,7 +480,9 @@ export function NotificationCenter({
       setStatusNotice(
         dispatchMode === "DRAFT"
           ? "Borrador de campaña guardado."
-          : `Campaña registrada para ${res.data.eligibleCount} destinatarios elegibles (${res.data.excludedNoConsent} excluidos sin consentimiento promocional).`
+          : res.data.eligibleCount > 0
+            ? `Campaña encolada en Outbox para ${res.data.eligibleCount} destinatarios elegibles (${res.data.excludedNoConsent} excluidos sin consentimiento promocional). El envío real depende de la ejecución del worker Outbox y la aceptación del proveedor.`
+            : `Campaña registrada sin destinatarios elegibles (${res.data.excludedNoConsent} excluidos sin consentimiento promocional). No se encolaron envíos.`
       );
       await loadCenter();
     } finally {
@@ -650,7 +669,7 @@ export function NotificationCenter({
                           {camp.name}
                         </h3>
                         <span className="rounded-full bg-[#fbf4f6] px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[#17171d]/70">
-                          {camp.status}
+                          {CAMPAIGN_STATUS_LABELS[camp.status] ?? camp.status}
                         </span>
                         <span className="rounded-full bg-[#fef2ed] px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[#c84b28]">
                           {camp.campaign_type}
@@ -846,7 +865,7 @@ export function NotificationCenter({
                       </td>
                       <td className="px-4 py-2.5">
                         <span className="rounded-full bg-[#fbf4f6] px-2 py-0.5 font-mono text-[10.5px]">
-                          {del.status}
+                          {DELIVERY_STATUS_LABELS[del.status] ?? del.status}
                         </span>
                         {del.last_error && (
                           <p className="mt-0.5 text-[11px] text-[#b91c1c]">
@@ -1218,7 +1237,12 @@ export function NotificationCenter({
                         onChange={(e) => setChEmail(e.target.checked)}
                         className="accent-[#d94f26]"
                       />
-                      <span>Correo electrónico (Resend)</span>
+                      <span>
+                        Correo electrónico (Resend)
+                        {effectiveData && !effectiveData.channelReadiness.EMAIL.configured
+                          ? " · No configurado"
+                          : ""}
+                      </span>
                     </label>
                     <label className="flex items-center gap-2">
                       <input
@@ -1227,7 +1251,12 @@ export function NotificationCenter({
                         onChange={(e) => setChGoogle(e.target.checked)}
                         className="accent-[#d94f26]"
                       />
-                      <span>Google Wallet</span>
+                      <span>
+                        Google Wallet (addMessage)
+                        {effectiveData && !effectiveData.channelReadiness.GOOGLE_WALLET.configured
+                          ? " · No configurado"
+                          : ""}
+                      </span>
                     </label>
                     <label className="flex items-center gap-2">
                       <input
@@ -1236,8 +1265,16 @@ export function NotificationCenter({
                         onChange={(e) => setChApple(e.target.checked)}
                         className="accent-[#d94f26]"
                       />
-                      <span>Apple Wallet (requiere cert. Apple)</span>
+                      <span>
+                        Apple Wallet (PassKit + APNs)
+                        {effectiveData && !effectiveData.channelReadiness.APPLE_WALLET.configured
+                          ? ` · ${effectiveData.channelReadiness.APPLE_WALLET.note}`
+                          : ""}
+                      </span>
                     </label>
+                    <p className="pt-1 text-[11px] leading-snug text-[#17171d]/55">
+                      «Aceptado por proveedor» confirma recepción por Resend, Google o APNs; el aviso visible en pantalla depende del sistema operativo y permisos del dispositivo.
+                    </p>
                   </div>
 
                   <div className="space-y-2 rounded-xl border border-[#18181f]/10 p-3.5 text-[12.5px]">

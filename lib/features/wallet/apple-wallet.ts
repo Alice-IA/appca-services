@@ -575,6 +575,23 @@ export function buildApplePassJson(params: {
     });
   }
 
+  const latestCampaignMessage = context.latestCampaignMessage?.message?.trim()
+    ? context.latestCampaignMessage
+    : null;
+  if (latestCampaignMessage) {
+    const campaignTitle = latestCampaignMessage.title?.trim();
+    const campaignBody = latestCampaignMessage.message.trim();
+    const formattedCampaignValue = campaignTitle
+      ? `${campaignTitle} — ${campaignBody}`
+      : campaignBody;
+    backFields.push({
+      key: "latest_campaign_message",
+      label: "NOVEDAD",
+      value: formattedCampaignValue,
+      changeMessage: "%@",
+    });
+  }
+
   backFields.push({
     key: "version",
     label: "Versión de saldo",

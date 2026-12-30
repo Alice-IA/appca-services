@@ -1,6 +1,7 @@
 import type { InsForgeClient } from "@insforge/sdk";
 import { processCampaignDispatchOutboxEvent } from "@/lib/features/notifications/batch-campaign-dispatcher";
 import { processNotificationOutboxEvent } from "@/lib/features/notifications/campaign-notification-service";
+import type { ApnsTransportFn } from "@/lib/features/wallet/apple-apns";
 import { syncAccountWallets } from "@/lib/features/wallet/wallet-sync-service";
 
 export interface OutboxEventRow {
@@ -149,6 +150,134 @@ export async function processOutboxBatch(params: {
         message,
       });
     }
+  }
+
+  return summary;
+}
+
+/**
+ * Processes ONLY the pending `campaign.dispatch.requested` outbox event(s) for a single
+ * explicit `campaignId` WITHOUT claiming or draining any other event from `outbox_events`.
+ * Ideal for controlled single-campaign QA verification before enabling the general cron.
+ */
+export async function processSingleCampaignOutboxEvent(params: {
+  adminClient: InsForgeClient;
+  campaignId: string;
+  lockSeconds?: number;
+  env?: Record<string, string | undefined>;
+  fetchImpl?: typeof fetch;
+  apnsTransport?: ApnsTransportFn;
+  apnsCaPem?: string;
+}): Promise<
+  OutboxBatchSummary & {
+    targetedCampaignId: string;
+    dispatchResult?: Awaited<
+      ReturnType<typeof processCampaignDispatchOutboxEvent>
+    >;
+  }
+> {
+  const lockSeconds = Math.max(15, Math.min(900, Math.floor(params.lockSeconds ?? 120)));
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const lockedUntilIso = new Date(nowMs + lockSeconds * 1000).toISOString();
+
+  const pendingResp = await params.adminClient.database
+    .from("outbox_events")
+    .select("*")
+    .eq("event_type", "campaign.dispatch.requested")
+    .eq("aggregate_id", params.campaignId)
+    .eq("status", "PENDING")
+    .order("created_at", { ascending: true })
+    .limit(1);
+
+  if (pendingResp.error) {
+    throw new Error(
+      `No se pudo consultar el evento Outbox de la campaña: ${pendingResp.error.message}`
+    );
+  }
+
+  const candidate = (
+    Array.isArray(pendingResp.data) ? pendingResp.data[0] : null
+  ) as OutboxEventRow | null;
+
+  const summary: OutboxBatchSummary & {
+    targetedCampaignId: string;
+    dispatchResult?: Awaited<
+      ReturnType<typeof processCampaignDispatchOutboxEvent>
+    >;
+  } = {
+    targetedCampaignId: params.campaignId,
+    claimed: 0,
+    completed: 0,
+    retried: 0,
+    deadLettered: 0,
+    errors: [],
+  };
+
+  if (!candidate) {
+    return summary;
+  }
+
+  // Conditionally claim ONLY this single PENDING event (zero impact on other queue rows)
+  const claimResp = await params.adminClient.database
+    .from("outbox_events")
+    .update({
+      status: "PROCESSING",
+      attempts: Number(candidate.attempts ?? 0) + 1,
+      locked_until: lockedUntilIso,
+    })
+    .eq("id", candidate.id)
+    .eq("status", "PENDING")
+    .select("*")
+    .maybeSingle();
+
+  if (claimResp.error || !claimResp.data) {
+    return summary;
+  }
+
+  const claimed = claimResp.data as OutboxEventRow;
+  summary.claimed = 1;
+
+  try {
+    const dispatchResult = await processCampaignDispatchOutboxEvent({
+      adminClient: params.adminClient,
+      businessId: claimed.business_id,
+      campaignId: params.campaignId,
+      env: params.env,
+      fetchImpl: params.fetchImpl,
+      apnsTransport: params.apnsTransport,
+      apnsCaPem: params.apnsCaPem,
+    });
+    summary.dispatchResult = dispatchResult;
+
+    await params.adminClient.database.rpc("rpc_complete_outbox_event", {
+      p_event_id: claimed.id,
+    });
+    summary.completed = 1;
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : `Error desconocido procesando campaña dirigida (${nowIso})`;
+    const backoff = computeOutboxBackoffSeconds(claimed.attempts);
+    const failRes = await params.adminClient.database.rpc("rpc_fail_outbox_event", {
+      p_event_id: claimed.id,
+      p_error_message: message,
+      p_backoff_seconds: backoff,
+    });
+
+    const finalStatus = (failRes.data as { status?: string } | null)?.status;
+    if (finalStatus === "FAILED" || claimed.attempts >= claimed.max_attempts) {
+      summary.deadLettered = 1;
+    } else {
+      summary.retried = 1;
+    }
+
+    summary.errors.push({
+      eventId: claimed.id,
+      eventType: claimed.event_type,
+      message,
+    });
   }
 
   return summary;

@@ -1,3 +1,4 @@
+import { getAppleApnsReadiness } from "@/lib/features/wallet/apple-apns";
 import { isAppleWalletSigningConfigured } from "@/lib/features/wallet/apple-wallet";
 import { isGoogleWalletConfigured } from "@/lib/features/wallet/google-wallet";
 import type {
@@ -64,14 +65,27 @@ export function getChannelProviderReadiness(
         };
   }
 
-  // APPLE_WALLET: strictly PassKit updates, never conventional push notifications
-  return isAppleWalletSigningConfigured(env)
-    ? { channel, configured: true }
-    : {
-        channel,
-        configured: false,
-        reason: "Apple Wallet aún no está habilitado.",
-      };
+  // APPLE_WALLET: requires PassKit signing certificates AND active APNs push configuration
+  if (!isAppleWalletSigningConfigured(env)) {
+    return {
+      channel,
+      configured: false,
+      reason: "Apple Wallet aún no está habilitado (faltan certificados PassKit).",
+    };
+  }
+
+  const apnsReadiness = getAppleApnsReadiness(env);
+  if (apnsReadiness.ready) {
+    return { channel, configured: true };
+  }
+
+  return {
+    channel,
+    configured: false,
+    reason:
+      apnsReadiness.reason ??
+      "Apple Wallet APNs no está habilitado o su configuración es inválida.",
+  };
 }
 
 export type EligibilityOutcome =

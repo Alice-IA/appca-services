@@ -1,6 +1,12 @@
 import type { InsForgeClient } from "@insforge/sdk";
 import { z } from "zod";
-import { syncAccountWallets } from "@/lib/features/wallet/wallet-sync-service";
+import type { ApnsTransportFn } from "@/lib/features/wallet/apple-apns";
+import {
+  addGoogleLoyaltyObjectMessage,
+  getGoogleWalletConfig,
+  isGoogleWalletConfigured,
+} from "@/lib/features/wallet/google-wallet";
+import { sendAppleWalletCampaignPush } from "@/lib/features/wallet/wallet-sync-service";
 import {
   PulsoBackendError,
   createCorrelationId,
@@ -135,7 +141,9 @@ async function evaluateRecipientsForBusiness(params: {
     });
   }
 
-  // 2. Load customer consents for (channel, purpose)
+  // 2. Load EXPLICIT customer consents strictly for (channel, purpose).
+  // No cross-channel fallback: Wallet promotional campaigns require explicit
+  // `(APPLE_WALLET, PROMOTIONAL) = GRANTED` or `(GOOGLE_WALLET, PROMOTIONAL) = GRANTED`.
   const consentRes = await adminClient.database
     .from("customer_consents")
     .select("customer_id, consent_status")
@@ -447,6 +455,47 @@ export async function createAndDispatchCampaign(params: {
   };
 }
 
+async function finalizeCampaignStatusIfComplete(params: {
+  adminClient: InsForgeClient;
+  businessId: string;
+  campaignId: string | null | undefined;
+  nowIso: string;
+}): Promise<void> {
+  if (!params.campaignId) return;
+  try {
+    const resp = await params.adminClient.database
+      .from("notifications")
+      .select("status")
+      .eq("business_id", params.businessId)
+      .eq("campaign_id", params.campaignId);
+
+    if (resp.error || !Array.isArray(resp.data) || resp.data.length === 0) return;
+
+    const statuses = (resp.data as Array<{ status?: string }>).map((r) =>
+      String(r.status ?? "")
+    );
+    if (statuses.some((s) => s === "PENDING")) return;
+
+    const acceptedCount = statuses.filter(
+      (s) => s === "ACCEPTED" || s === "SENT"
+    ).length;
+    const failedCount = statuses.filter((s) => s === "FAILED").length;
+    const finalStatus =
+      acceptedCount === 0 && failedCount > 0 ? "FAILED" : "COMPLETED";
+
+    await params.adminClient.database
+      .from("campaigns")
+      .update({
+        status: finalStatus,
+        completed_at: params.nowIso,
+      })
+      .eq("business_id", params.businessId)
+      .eq("id", params.campaignId);
+  } catch {
+    // Non-fatal campaign status roll-up
+  }
+}
+
 /**
  * Processes a claimed `notification.requested` Outbox event against real external providers.
  */
@@ -456,13 +505,21 @@ export async function processNotificationOutboxEvent(params: {
   notificationId: string;
   env?: Record<string, string | undefined>;
   fetchImpl?: typeof fetch;
+  apnsTransport?: ApnsTransportFn;
+  apnsCaPem?: string;
+  apnsMaxAttempts?: number;
+  apnsRetryBaseDelayMs?: number;
+  apnsTimeoutMs?: number;
+  now?: () => number;
 }): Promise<{ status: "ACCEPTED" | "SKIPPED" }> {
   const { adminClient, businessId, notificationId } = params;
+  const env = params.env ?? process.env;
+  const now = params.now ?? Date.now;
 
   const { data: notif, error } = await adminClient.database
     .from("notifications")
     .select(
-      "id, business_id, customer_id, loyalty_account_id, channel, title, message, status, deduplication_key, customers(full_name, email), businesses(name)"
+      "id, business_id, campaign_id, customer_id, loyalty_account_id, channel, notification_type, title, message, status, deduplication_key, customers(full_name, email), businesses(name), campaigns(status)"
     )
     .eq("business_id", businessId)
     .eq("id", notificationId)
@@ -480,7 +537,65 @@ export async function processNotificationOutboxEvent(params: {
     return { status: "SKIPPED" };
   }
 
+  const campaignId =
+    typeof notif.campaign_id === "string" ? notif.campaign_id : null;
+  const rawCampaign = Array.isArray(notif.campaigns)
+    ? (notif.campaigns[0] as { status?: string } | undefined)
+    : (notif.campaigns as { status?: string } | null | undefined);
+
+  // Never dispatch notifications belonging to a cancelled campaign
+  if (rawCampaign?.status === "CANCELLED") {
+    await adminClient.database
+      .from("notifications")
+      .update({
+        status: "FAILED",
+        error_message: "Campaña cancelada antes del despacho.",
+      })
+      .eq("id", notificationId);
+    return { status: "SKIPPED" };
+  }
+
   const channel = notif.channel as CommunicationChannel;
+  const notifType = (
+    typeof notif.notification_type === "string"
+      ? notif.notification_type
+      : "MANUAL_PROMOTION"
+  ) as PulsoNotificationType;
+  const requiredPurpose = resolveConsentPurpose(notifType);
+
+  // Live pre-dispatch consent re-verification strictly for (channel, requiredPurpose)
+  const liveConsentRes = await adminClient.database
+    .from("customer_consents")
+    .select("consent_status")
+    .eq("business_id", businessId)
+    .eq("customer_id", String(notif.customer_id))
+    .eq("channel", channel)
+    .eq("purpose", requiredPurpose)
+    .maybeSingle();
+
+  const liveConsentStatus =
+    !liveConsentRes.error && liveConsentRes.data
+      ? ((liveConsentRes.data as { consent_status?: ConsentStatus }).consent_status ??
+        null)
+      : null;
+
+  if (liveConsentStatus !== "GRANTED") {
+    const nowIso = new Date(now()).toISOString();
+    await adminClient.database
+      .from("notifications")
+      .update({
+        status: "SKIPPED_NO_CONSENT",
+        error_message: `El cliente no cuenta con consentimiento ${requiredPurpose} explícito y vigente en ${channel} al momento del despacho.`,
+      })
+      .eq("id", notificationId);
+    await finalizeCampaignStatusIfComplete({
+      adminClient,
+      businessId,
+      campaignId,
+      nowIso,
+    });
+    return { status: "SKIPPED" };
+  }
   const cust = notif.customers as unknown as {
     full_name?: string;
     email?: string | null;
@@ -490,6 +605,7 @@ export async function processNotificationOutboxEvent(params: {
   try {
     if (channel === "EMAIL") {
       if (!cust?.email) {
+        const nowIso = new Date(now()).toISOString();
         await adminClient.database
           .from("notifications")
           .update({
@@ -497,10 +613,16 @@ export async function processNotificationOutboxEvent(params: {
             error_message: "El cliente no cuenta con correo electrónico.",
           })
           .eq("id", notificationId);
+        await finalizeCampaignStatusIfComplete({
+          adminClient,
+          businessId,
+          campaignId,
+          nowIso,
+        });
         return { status: "SKIPPED" };
       }
 
-      const config = getResendConfig(params.env);
+      const config = getResendConfig(env);
       const title = String(notif.title ?? biz?.name ?? "Aviso de Appca");
       const message = String(notif.message ?? "");
 
@@ -520,15 +642,23 @@ export async function processNotificationOutboxEvent(params: {
         fetchImpl: params.fetchImpl,
       });
 
+      const nowIso = new Date(now()).toISOString();
       await adminClient.database
         .from("notifications")
         .update({
           status: "ACCEPTED",
           provider_reference: sent.providerReference,
-          sent_at: new Date().toISOString(),
+          sent_at: nowIso,
           error_message: null,
         })
         .eq("id", notificationId);
+
+      await finalizeCampaignStatusIfComplete({
+        adminClient,
+        businessId,
+        campaignId,
+        nowIso,
+      });
 
       return { status: "ACCEPTED" };
     }
@@ -537,54 +667,200 @@ export async function processNotificationOutboxEvent(params: {
       if (!notif.loyalty_account_id) {
         throw new PulsoBackendError({
           code: "VALIDATION_ERROR",
-          message: "Falta loyalty_account_id para actualizar el pase de Google Wallet.",
+          message: "Falta loyalty_account_id para enviar el mensaje en Google Wallet.",
         });
       }
 
-      const outcomes = await syncAccountWallets({
-        adminClient,
-        businessId,
-        loyaltyAccountId: String(notif.loyalty_account_id),
-        eventBalanceVersion: Number.MAX_SAFE_INTEGER,
-        platforms: ["GOOGLE"],
-        fetchImpl: params.fetchImpl,
-      });
-      const google = outcomes.find((o) => o.platform === "GOOGLE");
-      if (!google || google.status === "PENDING_CONFIGURATION") {
+      if (!isGoogleWalletConfigured(env)) {
         throw new PulsoBackendError({
           code: "CONFIGURATION_ERROR",
-          message: google?.reason ?? "Google Wallet no configurado.",
+          message: "Google Wallet no está configurado en el servidor.",
         });
       }
 
+      const googlePassResp = await adminClient.database
+        .from("wallet_passes")
+        .select("id, status")
+        .eq("business_id", businessId)
+        .eq("loyalty_account_id", String(notif.loyalty_account_id))
+        .eq("platform", "GOOGLE")
+        .eq("status", "ACTIVE")
+        .maybeSingle();
+
+      if (!googlePassResp.error && !googlePassResp.data) {
+        const nowIso = new Date(now()).toISOString();
+        await adminClient.database
+          .from("notifications")
+          .update({
+            status: "FAILED",
+            error_message: "Cliente sin pase de Google Wallet emitido.",
+          })
+          .eq("id", notificationId);
+        await finalizeCampaignStatusIfComplete({
+          adminClient,
+          businessId,
+          campaignId,
+          nowIso,
+        });
+        return { status: "SKIPPED" };
+      }
+
+      const title = String(notif.title ?? biz?.name ?? "Aviso de Appca");
+      const message = String(notif.message ?? "");
+      const gw = await addGoogleLoyaltyObjectMessage({
+        config: getGoogleWalletConfig(env),
+        loyaltyAccountId: String(notif.loyalty_account_id),
+        messageId: `notif_${notificationId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 24)}`,
+        header: title,
+        body: message,
+        fetchImpl: params.fetchImpl,
+      });
+
+      const nowIso = new Date(now()).toISOString();
       await adminClient.database
         .from("notifications")
         .update({
           status: "ACCEPTED",
-          provider_reference: google.externalId ?? "google-wallet-sync",
-          sent_at: new Date().toISOString(),
+          provider_reference: gw.messageId,
+          sent_at: nowIso,
           error_message: null,
         })
         .eq("id", notificationId);
 
+      await finalizeCampaignStatusIfComplete({
+        adminClient,
+        businessId,
+        campaignId,
+        nowIso,
+      });
+
       return { status: "ACCEPTED" };
     }
 
-    // APPLE_WALLET: strictly PassKit update (requires signed Apple Developer certs)
-    throw new PulsoBackendError({
-      code: "CONFIGURATION_ERROR",
-      message:
-        "Apple Wallet no está disponible para despacho hasta configurar certificados de firma PassKit (.p12 y WWDR).",
+    // APPLE_WALLET: PassKit campaign message + APNs empty `{}` update push
+    const pushRes = await sendAppleWalletCampaignPush({
+      adminClient,
+      businessId,
+      customerId: String(notif.customer_id),
+      loyaltyAccountId: notif.loyalty_account_id
+        ? String(notif.loyalty_account_id)
+        : null,
+      env,
+      apnsTransport: params.apnsTransport,
+      apnsCaPem: params.apnsCaPem,
+      apnsMaxAttempts: params.apnsMaxAttempts,
+      apnsRetryBaseDelayMs: params.apnsRetryBaseDelayMs,
+      apnsTimeoutMs: params.apnsTimeoutMs,
+      now,
     });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "Error enviando notificación.";
+
+    const nowIso = new Date(now()).toISOString();
+
+    if (pushRes.outcome === "APNS_ACCEPTED") {
+      await adminClient.database
+        .from("notifications")
+        .update({
+          status: "ACCEPTED",
+          provider_reference: `apns:${pushRes.passTypeId ?? "pass"}:${pushRes.apnsAcceptedCount}dev`,
+          sent_at: nowIso,
+          error_message: null,
+        })
+        .eq("id", notificationId);
+
+      await finalizeCampaignStatusIfComplete({
+        adminClient,
+        businessId,
+        campaignId,
+        nowIso,
+      });
+
+      return { status: "ACCEPTED" };
+    }
+
+    if (
+      pushRes.outcome === "NO_REGISTERED_DEVICES" ||
+      pushRes.outcome === "INVALID_TOKENS_REMOVED" ||
+      pushRes.outcome === "DISABLED"
+    ) {
+      await adminClient.database
+        .from("notifications")
+        .update({
+          status: "FAILED",
+          error_message: pushRes.reason.slice(0, 500),
+        })
+        .eq("id", notificationId);
+
+      await finalizeCampaignStatusIfComplete({
+        adminClient,
+        businessId,
+        campaignId,
+        nowIso,
+      });
+
+      return { status: "SKIPPED" };
+    }
+
+    if (pushRes.outcome === "FAILED" && pushRes.retryableFailure) {
+      // Keep status PENDING so Outbox exponential backoff retries can re-attempt APNs
+      await adminClient.database
+        .from("notifications")
+        .update({
+          error_message: pushRes.reason.slice(0, 500),
+        })
+        .eq("id", notificationId);
+      throw new PulsoBackendError({
+        code: "EXTERNAL_PROVIDER_ERROR",
+        status: 502,
+        message: pushRes.reason,
+      });
+    }
+
     await adminClient.database
       .from("notifications")
       .update({
         status: "FAILED",
-        error_message: msg.slice(0, 500),
+        error_message: pushRes.reason.slice(0, 500),
       })
       .eq("id", notificationId);
+
+    await finalizeCampaignStatusIfComplete({
+      adminClient,
+      businessId,
+      campaignId,
+      nowIso,
+    });
+
+    throw new PulsoBackendError({
+      code:
+        pushRes.outcome === "INVALID_CONFIGURATION"
+          ? "CONFIGURATION_ERROR"
+          : "EXTERNAL_PROVIDER_ERROR",
+      status: pushRes.outcome === "INVALID_CONFIGURATION" ? 503 : 502,
+      message: pushRes.reason,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Error enviando notificación.";
+    // Only flip to FAILED if not intentionally preserved as PENDING for retryable APNs backoff
+    const isRetryableExternal =
+      err instanceof PulsoBackendError &&
+      err.code === "EXTERNAL_PROVIDER_ERROR" &&
+      channel === "APPLE_WALLET";
+    if (!isRetryableExternal) {
+      const nowIso = new Date(now()).toISOString();
+      await adminClient.database
+        .from("notifications")
+        .update({
+          status: "FAILED",
+          error_message: msg.slice(0, 500),
+        })
+        .eq("id", notificationId);
+      await finalizeCampaignStatusIfComplete({
+        adminClient,
+        businessId,
+        campaignId,
+        nowIso,
+      });
+    }
     throw err;
   }
 }
