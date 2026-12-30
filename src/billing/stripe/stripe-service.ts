@@ -2,7 +2,11 @@ import type { InsForgeClient } from "@insforge/sdk";
 import { z } from "zod";
 import { getStripeConfigReadiness } from "@/lib/insforge/config-status";
 import { getPulsoAppEnv } from "@/lib/insforge/env";
-import { PulsoBackendError, createCorrelationId } from "@/lib/insforge/errors";
+import {
+  PulsoBackendError,
+  createCorrelationId,
+  normalizeInsForgeError,
+} from "@/lib/insforge/errors";
 import { uuidSchema } from "@/lib/validation/pulso-schemas";
 import { requirePermission } from "@/src/core/permissions";
 import { writeAuditLog } from "@/src/shared/audit";
@@ -153,8 +157,23 @@ export interface BillingOverviewPayload {
   /** Currently enabled branches eligible for retention selection during downgrade */
   enabledProductBranches: DowngradeBranchCandidate[];
   hasBillingCustomer: boolean;
+  /** True only when the active product subscription has a real Stripe subscription ID (`sub_...`) */
+  hasLinkedStripeSubscription: boolean;
   /** Centralized invoice history across all products */
   invoices: BillingInvoiceItem[];
+}
+
+export function isLinkedStripeSubscriptionId(raw: unknown): boolean {
+  return typeof raw === "string" && /^sub_[A-Za-z0-9]+/.test(raw.trim());
+}
+
+function pickBestSubscriptionRowForProduct(
+  rows: Array<Record<string, unknown>>
+): Record<string, unknown> | null {
+  if (rows.length === 0) return null;
+  return (
+    rows.find((r) => r.status === "active" || r.status === "trialing") ?? rows[0]
+  );
 }
 
 export interface ReconcileBillingResult {
@@ -629,16 +648,33 @@ export async function changeOrganizationSubscriptionPlan(params: {
     correlationId,
   });
 
+  // Query `subscriptions` WITHOUT embedding `billing_plans(...)` because `subscriptions`
+  // holds two FKs to `billing_plans` (`subscriptions_plan_id_fkey` and
+  // `fk_subscriptions_product_plan`), which causes PostgREST PGRST201 ambiguity.
+  // Also query a list ordered by `updated_at DESC` so historical canceled rows for the
+  // same `(business_id, product_id)` never trigger `.maybeSingle()` PGRST116 errors.
   const subResp = await params.adminClient.database
     .from("subscriptions")
     .select(
-      "id, business_id, product_id, plan_id, price_id, stripe_subscription_id, stripe_price_id, status, billing_interval, current_period_start, current_period_end, metadata, billing_plans(code, name)"
+      "id, business_id, product_id, plan_id, price_id, stripe_subscription_id, stripe_price_id, status, billing_interval, current_period_start, current_period_end, metadata, updated_at"
     )
     .eq("business_id", parsed.organizationId)
     .eq("product_id", product.id)
-    .maybeSingle();
+    .order("updated_at", { ascending: false })
+    .limit(20);
 
-  const subRow = subResp.data as Record<string, unknown> | null;
+  if (subResp.error) {
+    throw normalizeInsForgeError(
+      subResp.error,
+      "No fue posible consultar tu suscripción actual. Intenta de nuevo.",
+      correlationId
+    );
+  }
+
+  const subRows = Array.isArray(subResp.data)
+    ? (subResp.data as Array<Record<string, unknown>>)
+    : [];
+  const subRow = pickBestSubscriptionRowForProduct(subRows);
   if (!subRow || !subRow.id) {
     throw new PulsoBackendError({
       code: "NOT_FOUND",
@@ -660,17 +696,38 @@ export async function changeOrganizationSubscriptionPlan(params: {
     });
   }
 
-  const stripeSubId = String(subRow.stripe_subscription_id ?? "");
-  if (!stripeSubId) {
+  const stripeSubId =
+    typeof subRow.stripe_subscription_id === "string"
+      ? subRow.stripe_subscription_id.trim()
+      : "";
+  if (!isLinkedStripeSubscriptionId(stripeSubId)) {
     throw new PulsoBackendError({
       code: "CONFLICT",
       status: 409,
-      message: "La suscripción no está vinculada a Stripe.",
+      message:
+        "Tu plan actual está asignado sin una suscripción vinculada en Stripe y no admite cambios automáticos desde este panel.",
       correlationId,
     });
   }
 
-  const joinedPlan = subRow.billing_plans as { code?: string; name?: string } | null;
+  // Resolve current plan separately (avoids PostgREST PGRST201 ambiguous embed)
+  const currentPlanResp = subRow.plan_id
+    ? await params.adminClient.database
+        .from("billing_plans")
+        .select("id, code, name")
+        .eq("id", String(subRow.plan_id))
+        .maybeSingle()
+    : { data: null, error: null };
+
+  if (currentPlanResp.error) {
+    throw normalizeInsForgeError(
+      currentPlanResp.error,
+      "No fue posible verificar el plan actual de tu suscripción.",
+      correlationId
+    );
+  }
+
+  const joinedPlan = currentPlanResp.data as { code?: string; name?: string } | null;
   const currentPlanCode = String(joinedPlan?.code ?? "ESSENTIAL").toUpperCase();
   const currentInterval: BillingInterval =
     subRow.billing_interval === "YEARLY" ? "YEARLY" : "MONTHLY";
@@ -1379,15 +1436,29 @@ export async function getBillingOverview(params: {
     : [];
 
   let activeSubMetadata: Record<string, unknown> | null = null;
+  let hasLinkedStripeSubscription = false;
   if (targetProduct) {
     const activeSubResp = await params.adminClient.database
       .from("subscriptions")
-      .select("metadata")
+      .select("id, status, stripe_subscription_id, metadata, updated_at")
       .eq("business_id", organizationId)
       .eq("product_id", targetProduct.id)
-      .maybeSingle();
-    if (activeSubResp.data?.metadata && typeof activeSubResp.data.metadata === "object") {
-      activeSubMetadata = activeSubResp.data.metadata as Record<string, unknown>;
+      .order("updated_at", { ascending: false })
+      .limit(20);
+    if (!activeSubResp.error && Array.isArray(activeSubResp.data)) {
+      const chosenSub = pickBestSubscriptionRowForProduct(
+        activeSubResp.data as Array<Record<string, unknown>>
+      );
+      if (chosenSub?.metadata && typeof chosenSub.metadata === "object") {
+        activeSubMetadata = chosenSub.metadata as Record<string, unknown>;
+      }
+      hasLinkedStripeSubscription = Boolean(
+        chosenSub &&
+          isOperationalSubscriptionStatus(
+            String(chosenSub.status ?? "") as StripeSubscriptionStatus
+          ) &&
+          isLinkedStripeSubscriptionId(chosenSub.stripe_subscription_id)
+      );
     }
   }
 
@@ -1429,6 +1500,7 @@ export async function getBillingOverview(params: {
     planChangePolicy,
     enabledProductBranches: downgradeInfo.enabledBranches,
     hasBillingCustomer: Boolean(customerResp.data?.id),
+    hasLinkedStripeSubscription,
     invoices,
   };
 }

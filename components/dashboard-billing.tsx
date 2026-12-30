@@ -276,6 +276,9 @@ export function DashboardBilling({
   const subscriptions = effectiveOverview?.subscriptions ?? [];
   const subStatus = ent?.subscriptionStatus ?? null;
   const hasOperationalSub = isOperationalSubscriptionStatus(subStatus);
+  const hasLinkedStripeSubscription =
+    effectiveOverview?.hasLinkedStripeSubscription ?? hasOperationalSub;
+  const canChangePlanInApp = hasOperationalSub && hasLinkedStripeSubscription;
   const statusMeta = subStatus ? SUBSCRIPTION_STATUS_LABELS[subStatus] : null;
   const plans =
     effectiveOverview?.plans ??
@@ -664,7 +667,12 @@ export function DashboardBilling({
                 ? "Cambia de plan desde aquí: las mejoras aplican al instante y los cambios a un plan inferior al término de tu periodo actual. La factura se ajusta al renovar."
                 : "Sin permanencia: mejora o cambia de plan cuando quieras directamente desde tu panel."}
             </p>
-            {hasOperationalSub && planChangePolicy && !planChangePolicy.canDowngradeThisMonth && (
+            {hasOperationalSub && !hasLinkedStripeSubscription && (
+              <p className="mt-1.5 rounded-lg border border-amber-500/30 bg-amber-50/70 px-3 py-2 text-[12px] text-amber-900">
+                Tu plan actual está asignado localmente sin una suscripción vinculada en Stripe. Los cambios automáticos de plan desde este panel no están disponibles para planes sin Stripe.
+              </p>
+            )}
+            {canChangePlanInApp && planChangePolicy && !planChangePolicy.canDowngradeThisMonth && (
               <p className="mt-1 text-[12px] font-medium text-amber-800">
                 {planChangePolicy.reason}
               </p>
@@ -789,7 +797,14 @@ export function DashboardBilling({
                     <div className="rounded-xl border border-amber-500/35 bg-amber-50 py-2.5 text-center text-[12.5px] font-semibold text-amber-800">
                       Cambio programado
                     </div>
-                  ) : hasOperationalSub ? (
+                  ) : hasOperationalSub && !hasLinkedStripeSubscription ? (
+                    <div
+                      title="Este plan está asignado sin suscripción activa en Stripe."
+                      className="rounded-xl border border-[#18181f]/12 bg-[#fcf9fa] py-2.5 text-center text-[12px] font-medium text-[#17171d]/55"
+                    >
+                      Plan sin suscripción en Stripe
+                    </div>
+                  ) : canChangePlanInApp ? (
                     <button
                       type="button"
                       disabled={
