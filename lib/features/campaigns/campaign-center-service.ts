@@ -1,7 +1,6 @@
 import type { InsForgeClient } from "@insforge/sdk";
 import { z } from "zod";
 import {
-  consumeUsage,
   getProductEntitlements,
   requireFeature,
 } from "@/src/billing/entitlements";
@@ -9,6 +8,7 @@ import { requirePermission } from "@/src/core/permissions";
 import { promotionConfigSchema } from "@/lib/features/coupons/coupon-engine-service";
 import { getChannelProviderReadiness } from "@/lib/features/notifications/notification-guards";
 import {
+  PulsoBackendError,
   createCorrelationId,
   normalizeInsForgeError,
   unwrapSdkResponse,
@@ -16,6 +16,11 @@ import {
 import { requireBusinessRole } from "@/lib/security/tenant-auth";
 import type { CampaignAudienceType } from "@/lib/types/domain";
 import { uuidSchema } from "@/lib/validation/pulso-schemas";
+import {
+  buildUnifiedNotificationHistory,
+  extractCampaignAudienceMetrics,
+  type UnifiedNotificationHistoryRow,
+} from "./notification-history";
 
 /**
  * Valid PostgreSQL values for `public.campaign_audience_type`.
@@ -91,12 +96,14 @@ export const createCampaignBuilderSchema = z.object({
   dispatchMode: z.enum(["DRAFT", "SEND_NOW", "SCHEDULE"]).default("DRAFT"),
   scheduledAt: z.string().datetime().nullable().optional(),
   promotion: promotionConfigSchema.nullable().optional(),
+  idempotencyKey: z.string().trim().min(8).max(128).optional(),
 });
 
 export const patchCampaignActionSchema = z.object({
   businessId: uuidSchema,
   campaignId: uuidSchema,
   action: z.enum(["CANCEL", "DUPLICATE", "DEACTIVATE_PROMOTION", "LAUNCH_DRAFT"]),
+  idempotencyKey: z.string().trim().min(8).max(128).optional(),
 });
 
 export const upsertAutomationSchema = z.object({
@@ -279,6 +286,87 @@ export function normalizeLegacyCampaignAudienceType(
   return mapSegmentToLegacyAudienceEnum(fallbackSegment ?? "MANUAL");
 }
 
+function isMissingCampaignRpcError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: unknown; message?: unknown };
+  const code = String(e.code ?? "");
+  if (code === "PGRST202" || code === "42883") return true;
+  const msg = String(e.message ?? "").toLowerCase();
+  return (
+    msg.includes("could not find the function") ||
+    msg.includes("rpc_create_and_enqueue_campaign") ||
+    msg.includes("rpc_launch_draft_campaign") ||
+    msg.includes("unexpected rpc") ||
+    msg === "not found"
+  );
+}
+
+function buildAtomicCampaignMigrationRequiredError(
+  correlationId: string
+): PulsoBackendError {
+  return new PulsoBackendError({
+    code: "CONFIGURATION_ERROR",
+    status: 503,
+    message:
+      "El lanzamiento de campañas requiere la migración 0017 (lanzamiento atómico y control de cuota), que aún no está disponible en la base de datos. No se descontó cuota ni se encoló ningún envío.",
+    correlationId,
+  });
+}
+
+function mapCampaignRpcError(
+  err: unknown,
+  fallbackMessage: string,
+  correlationId: string
+): PulsoBackendError {
+  const msg =
+    err && typeof err === "object" && "message" in err
+      ? String((err as { message?: unknown }).message ?? "")
+      : "";
+
+  if (
+    msg.includes("QUOTA_EXCEEDED") ||
+    msg.includes("PLAN_UPGRADE_REQUIRED") ||
+    msg.includes("SUBSCRIPTION_REQUIRED")
+  ) {
+    return new PulsoBackendError({
+      code: "FORBIDDEN",
+      status: 403,
+      message: msg.replace(/^[A-Z_]+:\s*/, ""),
+      correlationId,
+      cause: err,
+    });
+  }
+  if (msg.includes("CONFLICT:")) {
+    return new PulsoBackendError({
+      code: "CONFLICT",
+      status: 409,
+      message: msg.replace(/^CONFLICT:\s*/, ""),
+      correlationId,
+      cause: err,
+    });
+  }
+  if (msg.includes("NOT_FOUND:")) {
+    return new PulsoBackendError({
+      code: "NOT_FOUND",
+      status: 404,
+      message: msg.replace(/^NOT_FOUND:\s*/, ""),
+      correlationId,
+      cause: err,
+    });
+  }
+  if (msg.includes("VALIDATION_ERROR:")) {
+    return new PulsoBackendError({
+      code: "VALIDATION_ERROR",
+      status: 400,
+      message: msg.replace(/^VALIDATION_ERROR:\s*/, ""),
+      correlationId,
+      cause: err,
+    });
+  }
+
+  return normalizeInsForgeError(err, fallbackMessage, correlationId);
+}
+
 async function cleanupFailedCampaignCreation(params: {
   adminClient: InsForgeClient;
   businessId: string;
@@ -370,7 +458,6 @@ export async function createOrLaunchCampaign(params: {
     });
   }
 
-  // If launching now or scheduling, verify AND atomically consume monthly manual campaign quota
   const isLiveDispatch = parsed.dispatchMode !== "DRAFT";
   if (isLiveDispatch) {
     await requirePermission({
@@ -381,15 +468,6 @@ export async function createOrLaunchCampaign(params: {
       productCode: "loyalty",
       correlationId,
     });
-
-    await consumeUsage({
-      adminClient: params.adminClient,
-      organizationId: parsed.businessId,
-      productCode: "loyalty",
-      featureKey: "loyalty.campaigns.monthly_limit",
-      increment: 1,
-      correlationId,
-    });
   }
 
   const primaryChannel = parsed.channels.email
@@ -398,7 +476,6 @@ export async function createOrLaunchCampaign(params: {
       ? "GOOGLE_WALLET"
       : "APPLE_WALLET";
 
-  const nowIso = new Date().toISOString();
   const audiencePreview = await resolveEligibleAudienceCustomers({
     adminClient: params.adminClient,
     businessId: parsed.businessId,
@@ -408,14 +485,161 @@ export async function createOrLaunchCampaign(params: {
     channels: parsed.channels,
   });
 
-  const status =
-    parsed.dispatchMode === "DRAFT"
-      ? "DRAFT"
-      : parsed.dispatchMode === "SCHEDULE"
-        ? "SCHEDULED"
-        : audiencePreview.eligibleCustomerIds.length > 0
-          ? "DISPATCHING"
-          : "COMPLETED";
+  // Preferred path: ONE single PostgreSQL transaction (migration 0017) that validates &
+  // deducts quota, persists campaign + promotion + recipients, and publishes the outbox
+  // event atomically so no worker can ever observe an event before quota is confirmed.
+  if (typeof params.adminClient.database.rpc === "function") {
+    let rpcResp: { data: unknown; error: unknown } | null = null;
+    try {
+      rpcResp = await params.adminClient.database.rpc(
+        "rpc_create_and_enqueue_campaign",
+        {
+          p_business_id: parsed.businessId,
+          p_actor_user_id: params.actorUserId,
+          p_name: parsed.name,
+          p_campaign_type: parsed.campaignType,
+          p_audience_type: mapSegmentToLegacyAudienceEnum(parsed.audience.segment),
+          p_channel: primaryChannel,
+          p_title: parsed.title,
+          p_message: parsed.message,
+          p_image_url: parsed.imageUrl ?? null,
+          p_audience_config: parsed.audience,
+          p_channel_config: parsed.channels,
+          p_dispatch_mode: parsed.dispatchMode,
+          p_scheduled_at:
+            parsed.dispatchMode === "SCHEDULE"
+              ? parsed.scheduledAt ?? new Date().toISOString()
+              : null,
+          p_recipient_ids: audiencePreview.eligibleCustomerIds,
+          p_excluded_no_consent: audiencePreview.excludedNoConsent,
+          p_promotion: parsed.promotion
+            ? {
+                name: parsed.promotion.name,
+                description: parsed.promotion.description ?? null,
+                benefitType: parsed.promotion.benefitType,
+                benefitConfig: parsed.promotion.benefitConfig,
+                eligibilityConfig: parsed.promotion.eligibilityConfig,
+                startsAt: parsed.promotion.startsAt,
+                expiresAt: parsed.promotion.expiresAt,
+                totalLimit: parsed.promotion.totalLimit ?? null,
+                perCustomerLimit: parsed.promotion.perCustomerLimit,
+                allocationMode: parsed.promotion.allocationMode,
+                claimReservationMinutes:
+                  parsed.promotion.claimReservationMinutes ?? null,
+              }
+            : null,
+          p_promotion_branch_ids: parsed.promotion?.branchIds ?? [],
+          p_idempotency_key: parsed.idempotencyKey ?? null,
+          p_correlation_id: correlationId,
+        }
+      );
+    } catch (rpcThrown) {
+      if (!isMissingCampaignRpcError(rpcThrown)) {
+        throw mapCampaignRpcError(
+          rpcThrown,
+          "No se pudo crear la campaña.",
+          correlationId
+        );
+      }
+      rpcResp = null;
+    }
+
+    if (rpcResp) {
+      if (rpcResp.error) {
+        if (!isMissingCampaignRpcError(rpcResp.error)) {
+          throw mapCampaignRpcError(
+            rpcResp.error,
+            "No se pudo crear la campaña.",
+            correlationId
+          );
+        }
+      } else if (rpcResp.data && typeof rpcResp.data === "object") {
+        const d = rpcResp.data as {
+          campaign?: Record<string, unknown>;
+          promotion?: Record<string, unknown> | null;
+          eligibleCount?: number;
+          excludedNoConsent?: number;
+        };
+        if (d.campaign) {
+          return {
+            campaign: d.campaign,
+            promotion: d.promotion ?? null,
+            eligibleCount: Number(
+              d.eligibleCount ?? audiencePreview.eligibleCustomerIds.length
+            ),
+            excludedNoConsent: Number(
+              d.excludedNoConsent ?? audiencePreview.excludedNoConsent
+            ),
+          };
+        }
+      }
+    }
+  }
+
+  // Fail closed for ALL campaign launches (SEND_NOW / SCHEDULE) if migration 0017
+  // is not available: NEVER launch through a non-atomic fallback, NEVER deduct quota,
+  // and NEVER enqueue outbox events.
+  if (isLiveDispatch) {
+    throw buildAtomicCampaignMigrationRequiredError(correlationId);
+  }
+
+  // Safe DRAFT-only persistence when migration 0017 is not yet applied:
+  // never deducts quota, never creates campaign_recipients, and never writes outbox_events.
+  if (parsed.idempotencyKey) {
+    const existingResp = await params.adminClient.database
+      .from("campaigns")
+      .select("*")
+      .eq("business_id", parsed.businessId)
+      .order("created_at", { ascending: false })
+      .limit(50);
+
+    if (!existingResp.error && Array.isArray(existingResp.data)) {
+      const matchedCampaign = (
+        existingResp.data as Array<Record<string, unknown>>
+      ).find((row) => {
+        const snap = row.audience_snapshot as
+          | Record<string, unknown>
+          | null
+          | undefined;
+        return (
+          row.idempotency_key === parsed.idempotencyKey ||
+          snap?.idempotency_key === parsed.idempotencyKey
+        );
+      });
+
+      if (matchedCampaign) {
+        const promoResp = await params.adminClient.database
+          .from("promotions")
+          .select("*")
+          .eq("business_id", parsed.businessId)
+          .eq("campaign_id", String(matchedCampaign.id))
+          .maybeSingle();
+        const metrics = extractCampaignAudienceMetrics(
+          matchedCampaign.audience_snapshot as
+            | Record<string, unknown>
+            | null
+            | undefined
+        );
+        return {
+          campaign: matchedCampaign,
+          promotion:
+            !promoResp.error && promoResp.data
+              ? (promoResp.data as Record<string, unknown>)
+              : null,
+          eligibleCount: metrics.eligibleCount ?? 0,
+          excludedNoConsent: metrics.excludedNoConsent,
+        };
+      }
+    }
+  }
+
+  const initialAudienceSnapshot: Record<string, unknown> = {
+    segment: parsed.audience.segment,
+    eligible_count: audiencePreview.eligibleCustomerIds.length,
+    excluded_no_consent: audiencePreview.excludedNoConsent,
+    quota_consumed: false,
+    ...(parsed.idempotencyKey ? { idempotency_key: parsed.idempotencyKey } : {}),
+  };
 
   const campResp = await params.adminClient.database
     .from("campaigns")
@@ -431,17 +655,12 @@ export async function createOrLaunchCampaign(params: {
         image_url: parsed.imageUrl ?? null,
         audience_config: parsed.audience,
         channel_config: parsed.channels,
-        audience_snapshot: {
-          segment: parsed.audience.segment,
-          eligible_count: audiencePreview.eligibleCustomerIds.length,
-          excluded_no_consent: audiencePreview.excludedNoConsent,
-        },
-        status,
+        audience_snapshot: initialAudienceSnapshot,
+        status: "DRAFT",
         created_by: params.actorUserId,
-        scheduled_at:
-          parsed.dispatchMode === "SCHEDULE" ? parsed.scheduledAt ?? nowIso : null,
-        started_at: parsed.dispatchMode === "SEND_NOW" ? nowIso : null,
-        completed_at: status === "COMPLETED" ? nowIso : null,
+        scheduled_at: null,
+        started_at: null,
+        completed_at: null,
       },
     ])
     .select("*")
@@ -454,10 +673,6 @@ export async function createOrLaunchCampaign(params: {
   );
 
   const campaignId = String(campaign.id);
-
-  // Persist optional structured promotion/coupon engine rules and dispatch queue rows.
-  // If ANY downstream write fails, roll back newly created rows so no orphan promotion,
-  // coupon branch assignment, recipient, or dispatchable outbox event remains.
   let promotion: Record<string, unknown> | null = null;
   let createdPromotionId: string | null = null;
 
@@ -481,7 +696,7 @@ export async function createOrLaunchCampaign(params: {
             allocation_mode: parsed.promotion.allocationMode,
             claim_reservation_minutes:
               parsed.promotion.claimReservationMinutes ?? null,
-            status: isLiveDispatch ? "ACTIVE" : "DRAFT",
+            status: "DRAFT",
             created_by: params.actorUserId,
           },
         ])
@@ -514,57 +729,6 @@ export async function createOrLaunchCampaign(params: {
         }
       }
     }
-
-    // Enqueue campaign recipients & transactional outbox batch event for async dispatch
-    if (isLiveDispatch && audiencePreview.eligibleCustomerIds.length > 0) {
-      const recipientsResp = await params.adminClient.database
-        .from("campaign_recipients")
-        .insert(
-          audiencePreview.eligibleCustomerIds.map((customerId) => ({
-            business_id: parsed.businessId,
-            campaign_id: campaignId,
-            customer_id: customerId,
-            eligibility_status: "ELIGIBLE",
-          }))
-        );
-      if (recipientsResp.error) {
-        throw normalizeInsForgeError(
-          recipientsResp.error,
-          "No se pudieron registrar los destinatarios de la campaña.",
-          correlationId
-        );
-      }
-
-      const outboxResp = await params.adminClient.database
-        .from("outbox_events")
-        .insert([
-          {
-            business_id: parsed.businessId,
-            event_type: "campaign.dispatch.requested",
-            aggregate_type: "campaign",
-            aggregate_id: campaignId,
-            aggregate_version: 1,
-            correlation_id: correlationId,
-            next_attempt_at:
-              parsed.dispatchMode === "SCHEDULE" && parsed.scheduledAt
-                ? parsed.scheduledAt
-                : nowIso,
-            payload: {
-              campaign_id: campaignId,
-              promotion_id: createdPromotionId,
-              channels: parsed.channels,
-              recipient_count: audiencePreview.eligibleCustomerIds.length,
-            },
-          },
-        ]);
-      if (outboxResp.error) {
-        throw normalizeInsForgeError(
-          outboxResp.error,
-          "No se pudo encolar el despacho de la campaña.",
-          correlationId
-        );
-      }
-    }
   } catch (err) {
     await cleanupFailedCampaignCreation({
       adminClient: params.adminClient,
@@ -579,15 +743,16 @@ export async function createOrLaunchCampaign(params: {
     {
       business_id: parsed.businessId,
       actor_user_id: params.actorUserId,
-      action: isLiveDispatch ? "campaign.launched" : "campaign.draft_created",
+      action: "campaign.draft_created",
       resource_type: "campaign",
       resource_id: campaignId,
       correlation_id: correlationId,
       metadata: {
         campaign_type: parsed.campaignType,
-        dispatch_mode: parsed.dispatchMode,
+        dispatch_mode: "DRAFT",
         eligible_count: audiencePreview.eligibleCustomerIds.length,
         has_promotion: Boolean(promotion),
+        quota_consumed: false,
       },
     },
   ]);
@@ -698,40 +863,72 @@ export async function handleCampaignAction(params: {
     correlationId,
   });
 
-  await consumeUsage({
-    adminClient: params.adminClient,
-    organizationId: parsed.businessId,
-    productCode: "loyalty",
-    featureKey: "loyalty.campaigns.monthly_limit",
-    increment: 1,
-    correlationId,
-  });
-
-  const nowIso = new Date().toISOString();
-  const draftResp = await params.adminClient.database
+  // 1. Read campaign to determine audience/channels and detect idempotent retries
+  const initialCampResp = await params.adminClient.database
     .from("campaigns")
     .select("*")
     .eq("business_id", parsed.businessId)
     .eq("id", parsed.campaignId)
-    .eq("status", "DRAFT")
-    .single();
+    .maybeSingle();
 
-  const draftCampaign = unwrapSdkResponse<Record<string, unknown>>(
-    draftResp,
-    "Solo pueden enviarse campañas en estado borrador.",
-    correlationId
-  );
+  if (initialCampResp.error) {
+    throw normalizeInsForgeError(
+      initialCampResp.error,
+      "No fue posible consultar la campaña en borrador.",
+      correlationId
+    );
+  }
 
-  const audienceCfg = (draftCampaign.audience_config as {
+  if (!initialCampResp.data) {
+    throw new PulsoBackendError({
+      code: "NOT_FOUND",
+      status: 404,
+      message: "Campaña no encontrada.",
+      correlationId,
+    });
+  }
+
+  const initialCampaign = initialCampResp.data as Record<string, unknown>;
+  const initialSnap =
+    (initialCampaign.audience_snapshot as Record<string, unknown> | null) ?? {};
+
+  if (initialCampaign.status !== "DRAFT") {
+    if (
+      parsed.idempotencyKey &&
+      (initialCampaign.launch_idempotency_key === parsed.idempotencyKey ||
+        initialSnap.launch_idempotency_key === parsed.idempotencyKey)
+    ) {
+      return initialCampaign;
+    }
+    throw new PulsoBackendError({
+      code: "CONFLICT",
+      status: 409,
+      message: "Solo pueden enviarse campañas en estado borrador.",
+      correlationId,
+    });
+  }
+
+  const audienceCfg = (initialCampaign.audience_config as {
     segment?: AudienceSegment;
     programId?: string | null;
     manualCustomerIds?: string[];
   } | null) ?? { segment: "ALL" as AudienceSegment };
-  const channelCfg = (draftCampaign.channel_config as {
+  const rawChannelCfg = (initialCampaign.channel_config as {
     email?: boolean;
     googleWallet?: boolean;
     appleWallet?: boolean;
-  } | null) ?? { email: true, googleWallet: false, appleWallet: false };
+  } | null) ?? null;
+  const hasExplicitChannel = Boolean(
+    rawChannelCfg?.email || rawChannelCfg?.googleWallet || rawChannelCfg?.appleWallet
+  );
+  const fallbackChannel = String(initialCampaign.channel ?? "EMAIL").toUpperCase();
+  const channelCfg = hasExplicitChannel
+    ? rawChannelCfg!
+    : {
+        email: fallbackChannel === "EMAIL",
+        googleWallet: fallbackChannel === "GOOGLE_WALLET",
+        appleWallet: fallbackChannel === "APPLE_WALLET",
+      };
 
   const audiencePreview = await resolveEligibleAudienceCustomers({
     adminClient: params.adminClient,
@@ -742,69 +939,55 @@ export async function handleCampaignAction(params: {
     channels: channelCfg,
   });
 
-  const nextStatus =
-    audiencePreview.eligibleCustomerIds.length > 0 ? "DISPATCHING" : "COMPLETED";
+  // Preferred path: ONE single PostgreSQL transaction (migration 0017)
+  if (typeof params.adminClient.database.rpc === "function") {
+    let rpcResp: { data: unknown; error: unknown } | null = null;
+    try {
+      rpcResp = await params.adminClient.database.rpc(
+        "rpc_launch_draft_campaign",
+        {
+          p_business_id: parsed.businessId,
+          p_campaign_id: parsed.campaignId,
+          p_actor_user_id: params.actorUserId,
+          p_recipient_ids: audiencePreview.eligibleCustomerIds,
+          p_excluded_no_consent: audiencePreview.excludedNoConsent,
+          p_channel_config: channelCfg,
+          p_idempotency_key: parsed.idempotencyKey ?? null,
+          p_correlation_id: correlationId,
+        }
+      );
+    } catch (rpcThrown) {
+      if (!isMissingCampaignRpcError(rpcThrown)) {
+        throw mapCampaignRpcError(
+          rpcThrown,
+          "No fue posible lanzar la campaña en borrador.",
+          correlationId
+        );
+      }
+      rpcResp = null;
+    }
 
-  const launchResp = await params.adminClient.database
-    .from("campaigns")
-    .update({
-      status: nextStatus,
-      started_at: nowIso,
-      completed_at: nextStatus === "COMPLETED" ? nowIso : null,
-      audience_snapshot: {
-        segment: audienceCfg.segment ?? "ALL",
-        eligible_count: audiencePreview.eligibleCustomerIds.length,
-        excluded_no_consent: audiencePreview.excludedNoConsent,
-      },
-    })
-    .eq("business_id", parsed.businessId)
-    .eq("id", parsed.campaignId)
-    .eq("status", "DRAFT")
-    .select("*")
-    .single();
-
-  const launchedCampaign = unwrapSdkResponse<Record<string, unknown>>(
-    launchResp,
-    "Solo pueden enviarse campañas en estado borrador.",
-    correlationId
-  );
-
-  await params.adminClient.database
-    .from("promotions")
-    .update({ status: "ACTIVE" })
-    .eq("business_id", parsed.businessId)
-    .eq("campaign_id", parsed.campaignId)
-    .eq("status", "DRAFT");
-
-  if (audiencePreview.eligibleCustomerIds.length > 0) {
-    await params.adminClient.database.from("campaign_recipients").insert(
-      audiencePreview.eligibleCustomerIds.map((customerId) => ({
-        business_id: parsed.businessId,
-        campaign_id: parsed.campaignId,
-        customer_id: customerId,
-        eligibility_status: "ELIGIBLE",
-      }))
-    );
-
-    await params.adminClient.database.from("outbox_events").insert([
-      {
-        business_id: parsed.businessId,
-        event_type: "campaign.dispatch.requested",
-        aggregate_type: "campaign",
-        aggregate_id: parsed.campaignId,
-        aggregate_version: 1,
-        correlation_id: correlationId,
-        next_attempt_at: nowIso,
-        payload: {
-          campaign_id: parsed.campaignId,
-          channels: channelCfg,
-          recipient_count: audiencePreview.eligibleCustomerIds.length,
-        },
-      },
-    ]);
+    if (rpcResp) {
+      if (rpcResp.error) {
+        if (!isMissingCampaignRpcError(rpcResp.error)) {
+          throw mapCampaignRpcError(
+            rpcResp.error,
+            "No fue posible lanzar la campaña en borrador.",
+            correlationId
+          );
+        }
+      } else if (rpcResp.data && typeof rpcResp.data === "object") {
+        const d = rpcResp.data as { campaign?: Record<string, unknown> };
+        if (d.campaign) {
+          return d.campaign;
+        }
+      }
+    }
   }
 
-  return launchedCampaign;
+  // Fail closed when migration 0017 is unavailable: NEVER launch a draft through a
+  // non-atomic fallback, NEVER deduct quota, and NEVER enqueue outbox events.
+  throw buildAtomicCampaignMigrationRequiredError(correlationId);
 }
 
 export async function getNotificationCenterData(params: {
@@ -834,7 +1017,7 @@ export async function getNotificationCenterData(params: {
   };
   campaigns: Array<Record<string, unknown>>;
   automations: Array<Record<string, unknown>>;
-  deliveries: Array<Record<string, unknown>>;
+  deliveries: UnifiedNotificationHistoryRow[];
 }> {
   const correlationId = params.correlationId ?? createCorrelationId();
   const businessId = uuidSchema.parse(params.businessId);
@@ -848,50 +1031,131 @@ export async function getNotificationCenterData(params: {
     correlationId,
   });
 
-  let deliveriesQuery = params.adminClient.database
-    .from("notification_deliveries")
-    .select(
-      "id, channel, status, attempts, last_error, provider_reference, accepted_at, delivered_at, created_at, campaigns(name), customers(full_name, email)"
-    )
-    .eq("business_id", businessId)
-    .order("created_at", { ascending: false })
-    .limit(50);
+  const safeQuery = async (
+    queryPromise: PromiseLike<{ data?: unknown; error?: unknown }>
+  ): Promise<Array<Record<string, unknown>>> => {
+    try {
+      const resp = await queryPromise;
+      if (resp?.error || !Array.isArray(resp?.data)) return [];
+      return resp.data as Array<Record<string, unknown>>;
+    } catch {
+      return [];
+    }
+  };
 
-  if (params.channelFilter && params.channelFilter !== "ALL") {
-    deliveriesQuery = deliveriesQuery.eq("channel", params.channelFilter);
-  }
-  if (params.statusFilter && params.statusFilter !== "ALL") {
-    deliveriesQuery = deliveriesQuery.eq("status", params.statusFilter);
-  }
-
-  const [entitlements, campaignsResp, automationsResp, deliveriesResp, summaryRpc] =
-    await Promise.all([
-      getProductEntitlements({
-        adminClient: params.adminClient,
-        organizationId: businessId,
-        productCode: "loyalty",
-        correlationId,
-      }),
+  const [
+    entitlements,
+    campaignsResp,
+    automationsResp,
+    rawDeliveries,
+    rawDirectNotifications,
+    rawQueuedRecipients,
+    rawCampaignOutbox,
+    summaryRpc,
+  ] = await Promise.all([
+    getProductEntitlements({
+      adminClient: params.adminClient,
+      organizationId: businessId,
+      productCode: "loyalty",
+      correlationId,
+    }),
+    params.adminClient.database
+      .from("campaigns")
+      .select(
+        "id, name, campaign_type, title, message, status, audience_snapshot, channel, channel_config, scheduled_at, started_at, completed_at, created_at, promotions(id, name, benefit_type, allocation_mode, total_limit, claimed_count, redeemed_count, status, expires_at)"
+      )
+      .eq("business_id", businessId)
+      .order("created_at", { ascending: false })
+      .limit(40),
+    params.adminClient.database
+      .from("notification_automations")
+      .select("*")
+      .eq("business_id", businessId),
+    safeQuery(
       params.adminClient.database
-        .from("campaigns")
+        .from("notification_deliveries")
         .select(
-          "id, name, campaign_type, title, message, status, audience_snapshot, channel_config, scheduled_at, started_at, completed_at, created_at, promotions(id, name, benefit_type, allocation_mode, total_limit, claimed_count, redeemed_count, status, expires_at)"
+          "id, campaign_id, customer_id, channel, status, attempts, last_error, provider_reference, accepted_at, delivered_at, created_at, campaigns(name), customers(full_name, email)"
         )
         .eq("business_id", businessId)
         .order("created_at", { ascending: false })
-        .limit(40),
+        .limit(200)
+    ),
+    safeQuery(
       params.adminClient.database
-        .from("notification_automations")
-        .select("*")
-        .eq("business_id", businessId),
-      deliveriesQuery,
-      params.adminClient.database.rpc("rpc_get_notification_center_summary", {
-        p_business_id: businessId,
-        p_days: days,
-      }),
-    ]);
+        .from("notifications")
+        .select(
+          "id, campaign_id, customer_id, channel, notification_type, title, status, provider_reference, error_message, sent_at, created_at, campaigns(name), customers(full_name, email)"
+        )
+        .eq("business_id", businessId)
+        .order("created_at", { ascending: false })
+        .limit(200)
+    ),
+    safeQuery(
+      params.adminClient.database
+        .from("campaign_recipients")
+        .select(
+          "id, campaign_id, customer_id, eligibility_status, created_at, campaigns(id, name, status, channel, channel_config), customers(full_name, email)"
+        )
+        .eq("business_id", businessId)
+        .eq("eligibility_status", "ELIGIBLE")
+        .order("created_at", { ascending: false })
+        .limit(200)
+    ),
+    safeQuery(
+      params.adminClient.database
+        .from("outbox_events")
+        .select("id, aggregate_id, status, attempts, last_error, payload, created_at")
+        .eq("business_id", businessId)
+        .eq("event_type", "campaign.dispatch.requested")
+        .order("created_at", { ascending: false })
+        .limit(100)
+    ),
+    typeof params.adminClient.database.rpc === "function"
+      ? Promise.resolve(
+          params.adminClient.database.rpc("rpc_get_notification_center_summary", {
+            p_business_id: businessId,
+            p_days: days,
+          })
+        ).catch(() => ({ data: null, error: null }))
+      : Promise.resolve({ data: null, error: null }),
+  ]);
 
   const rawSummary = (summaryRpc.data as Record<string, number> | null) ?? {};
+
+  const unifiedHistory = buildUnifiedNotificationHistory({
+    deliveries: rawDeliveries,
+    directNotifications: rawDirectNotifications,
+    queuedRecipients: rawQueuedRecipients,
+    campaignOutboxEvents: rawCampaignOutbox,
+    channelFilter: params.channelFilter,
+    statusFilter: params.statusFilter,
+    limit: 100,
+  });
+
+  // Reconcile accepted/failed counts across both delivery flows within the requested window
+  const sinceMs = Date.now() - days * 24 * 60 * 60 * 1000;
+  let unifiedAcceptedInWindow = 0;
+  let unifiedFailedInWindow = 0;
+  for (const row of unifiedHistory.allUnfilteredRows) {
+    const ts = Date.parse(row.created_at);
+    if (Number.isFinite(ts) && ts < sinceMs) continue;
+    if (row.status === "ACCEPTED" || row.status === "DELIVERED") {
+      unifiedAcceptedInWindow += 1;
+    } else if (row.status === "FAILED") {
+      unifiedFailedInWindow += 1;
+    }
+  }
+
+  const campaignsList = (campaignsResp.data ?? []) as Array<Record<string, unknown>>;
+  const activeCampaignsCount = Math.max(
+    Number(rawSummary.activeCampaigns ?? 0),
+    campaignsList.filter((c) => c.status === "DISPATCHING").length
+  );
+  const scheduledCampaignsCount = Math.max(
+    Number(rawSummary.scheduledCampaigns ?? 0),
+    campaignsList.filter((c) => c.status === "SCHEDULED").length
+  );
 
   const emailR = getChannelProviderReadiness("EMAIL");
   const googleR = getChannelProviderReadiness("GOOGLE_WALLET");
@@ -900,10 +1164,16 @@ export async function getNotificationCenterData(params: {
   return {
     summary: {
       days,
-      deliveriesAccepted: Number(rawSummary.deliveriesAccepted ?? 0),
-      deliveriesFailed: Number(rawSummary.deliveriesFailed ?? 0),
-      activeCampaigns: Number(rawSummary.activeCampaigns ?? 0),
-      scheduledCampaigns: Number(rawSummary.scheduledCampaigns ?? 0),
+      deliveriesAccepted: Math.max(
+        Number(rawSummary.deliveriesAccepted ?? 0),
+        unifiedAcceptedInWindow
+      ),
+      deliveriesFailed: Math.max(
+        Number(rawSummary.deliveriesFailed ?? 0),
+        unifiedFailedInWindow
+      ),
+      activeCampaigns: activeCampaignsCount,
+      scheduledCampaigns: scheduledCampaignsCount,
       couponsClaimed: Number(rawSummary.couponsClaimed ?? 0),
       couponsRedeemed: Number(rawSummary.couponsRedeemed ?? 0),
       campaignsQuotaUsed: entitlements.campaignsUsed,
@@ -921,9 +1191,9 @@ export async function getNotificationCenterData(params: {
         note: appleR.reason ?? "Listo",
       },
     },
-    campaigns: (campaignsResp.data ?? []) as Array<Record<string, unknown>>,
+    campaigns: campaignsList,
     automations: (automationsResp.data ?? []) as Array<Record<string, unknown>>,
-    deliveries: (deliveriesResp.data ?? []) as Array<Record<string, unknown>>,
+    deliveries: unifiedHistory.rows,
   };
 }
 

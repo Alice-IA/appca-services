@@ -24,11 +24,13 @@ import {
   formatMinorCurrencyMxn,
 } from "@/lib/api/dashboard-client";
 import type { CardDraft } from "@/lib/card-builder-types";
+import { invalidateBillingOverviewCacheForBusiness } from "@/lib/features/billing/billing-overview-cache";
 import type {
   AudienceSegment,
   AutomationTriggerType,
   CampaignType,
 } from "@/lib/features/campaigns/campaign-center-service";
+import { extractCampaignAudienceMetrics } from "@/lib/features/campaigns/notification-history";
 import type {
   CouponAllocationMode,
   PromotionBenefitType,
@@ -60,7 +62,7 @@ interface CenterPayload {
     title: string | null;
     message: string;
     status: string;
-    audience_snapshot?: { eligible_count?: number; segment?: string } | null;
+    audience_snapshot?: Record<string, unknown> | null;
     scheduled_at: string | null;
     created_at: string;
     promotions?: Array<{
@@ -86,6 +88,8 @@ interface CenterPayload {
     id: string;
     channel: string;
     status: string;
+    raw_status?: string;
+    source?: "notification_deliveries" | "notifications" | "campaign_queue";
     attempts: number;
     last_error: string | null;
     provider_reference: string | null;
@@ -130,12 +134,36 @@ const CAMPAIGN_STATUS_LABELS: Record<string, string> = {
 };
 
 const DELIVERY_STATUS_LABELS: Record<string, string> = {
-  PENDING: "Encolado",
+  PENDING: "En cola",
   ACCEPTED: "Aceptado por proveedor",
+  SENT: "Aceptado por proveedor",
   DELIVERED: "Entregado",
   FAILED: "Fallido",
   SKIPPED: "Omitido",
+  SKIPPED_NO_CONSENT: "Omitido",
+  SKIPPED_RATE_LIMIT: "Omitido",
 };
+
+const DELIVERY_STATUS_STYLES: Record<string, string> = {
+  PENDING: "bg-amber-50 text-amber-800 border border-amber-500/20",
+  ACCEPTED: "bg-emerald-50 text-emerald-800 border border-emerald-500/20",
+  DELIVERED: "bg-emerald-50 text-emerald-800 border border-emerald-500/20",
+  FAILED: "bg-[#fef2f2] text-[#b91c1c] border border-[#dc2626]/20",
+  SKIPPED: "bg-[#f4f1f3] text-[#17171d]/70 border border-[#18181f]/10",
+};
+
+const HISTORY_SOURCE_LABELS: Record<string, string> = {
+  notification_deliveries: "Campañas",
+  campaign_queue: "Campañas",
+  notifications: "Informes",
+};
+
+function generateClientIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `camp-${crypto.randomUUID()}`;
+  }
+  return `camp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 const INPUT_CLASS =
   "w-full rounded-[8px] border border-[#18181f]/14 bg-white px-3 py-2 text-[13px] text-[#17171d] placeholder:text-[#17171d]/35 focus:border-[#d94f26] focus:outline-none focus:ring-2 focus:ring-[#d94f26]/15";
@@ -257,6 +285,9 @@ export function NotificationCenter({
   const [builderOpen, setBuilderOpen] = useState(false);
   const [confirmStep, setConfirmStep] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [builderIdempotencyKey, setBuilderIdempotencyKey] = useState<string>(() =>
+    generateClientIdempotencyKey()
+  );
 
   const [cName, setCName] = useState("");
   const [cType, setCType] = useState<CampaignType>("LIMITED_COUPON");
@@ -366,11 +397,21 @@ export function NotificationCenter({
     setStatusNotice(null);
     const res = await apiRequest("/api/campaigns", {
       method: "PATCH",
-      body: JSON.stringify({ businessId, campaignId, action }),
+      body: JSON.stringify({
+        businessId,
+        campaignId,
+        action,
+        ...(action === "LAUNCH_DRAFT"
+          ? { idempotencyKey: `launch-draft:${campaignId}` }
+          : {}),
+      }),
     });
     if (!res.ok) {
       setErrorMsg(res.error.message);
       return;
+    }
+    if (action === "LAUNCH_DRAFT") {
+      invalidateBillingOverviewCacheForBusiness(businessId);
     }
     setStatusNotice("Acción aplicada correctamente sobre la campaña.");
     await loadCenter();
@@ -429,6 +470,7 @@ export function NotificationCenter({
             appleWallet: chApple,
           },
           dispatchMode,
+          idempotencyKey: builderIdempotencyKey,
           scheduledAt:
             dispatchMode === "SCHEDULE" && scheduledLocal
               ? new Date(scheduledLocal).toISOString()
@@ -474,15 +516,19 @@ export function NotificationCenter({
 
       setBuilderOpen(false);
       setConfirmStep(false);
+      setBuilderIdempotencyKey(generateClientIdempotencyKey());
       setCName("");
       setCTitle("");
       setCMessage("");
+      if (dispatchMode !== "DRAFT" && res.data.eligibleCount > 0) {
+        invalidateBillingOverviewCacheForBusiness(businessId);
+      }
       setStatusNotice(
         dispatchMode === "DRAFT"
-          ? "Borrador de campaña guardado."
+          ? "Borrador de campaña guardado. No consume cuota mensual."
           : res.data.eligibleCount > 0
             ? `Campaña encolada en Outbox para ${res.data.eligibleCount} destinatarios elegibles (${res.data.excludedNoConsent} excluidos sin consentimiento promocional). El envío real depende de la ejecución del worker Outbox y la aceptación del proveedor.`
-            : `Campaña registrada sin destinatarios elegibles (${res.data.excludedNoConsent} excluidos sin consentimiento promocional). No se encolaron envíos.`
+            : `Campaña registrada sin destinatarios elegibles (${res.data.excludedNoConsent} excluidos sin consentimiento promocional). No se encolaron envíos ni se consumió cuota mensual.`
       );
       await loadCenter();
     } finally {
@@ -540,6 +586,7 @@ export function NotificationCenter({
             disabled={!backendConfigured}
             onClick={() => {
               setConfirmStep(false);
+              setBuilderIdempotencyKey(generateClientIdempotencyKey());
               setBuilderOpen(true);
             }}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] bg-[#d94f26] px-3.5 py-2 text-[12.5px] font-medium text-white shadow-[0_2px_10px_rgba(217,79,38,0.22)] hover:bg-[#c84b28] disabled:cursor-not-allowed disabled:opacity-45"
@@ -657,6 +704,13 @@ export function NotificationCenter({
           ) : (
             effectiveData.campaigns.map((camp) => {
               const promo = camp.promotions?.[0] ?? null;
+              const audienceMetrics = extractCampaignAudienceMetrics(
+                camp.audience_snapshot
+              );
+              const hasZeroRecipients =
+                camp.status !== "DRAFT" &&
+                camp.status !== "CANCELLED" &&
+                audienceMetrics.eligibleCount === 0;
               return (
                 <div
                   key={camp.id}
@@ -674,10 +728,37 @@ export function NotificationCenter({
                         <span className="rounded-full bg-[#fef2ed] px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-[#c84b28]">
                           {camp.campaign_type}
                         </span>
+                        {hasZeroRecipients && (
+                          <span className="rounded-full border border-amber-500/25 bg-amber-50 px-2.5 py-0.5 font-mono text-[10.5px] font-medium text-amber-800">
+                            Sin destinatarios elegibles
+                          </span>
+                        )}
                       </div>
                       <p className="mt-1 text-[13px] text-[#17171d]/70">
                         {camp.message}
                       </p>
+                      {hasZeroRecipients ? (
+                        <p className="mt-1.5 text-[12px] text-amber-800">
+                          Sin destinatarios elegibles
+                          {audienceMetrics.excludedNoConsent > 0
+                            ? ` (${audienceMetrics.excludedNoConsent} sin consentimiento promocional)`
+                            : ""}
+                          {audienceMetrics.skippedRateLimit > 0
+                            ? ` (${audienceMetrics.skippedRateLimit} por límite de frecuencia)`
+                            : ""}
+                          . No se encolaron envíos.
+                        </p>
+                      ) : audienceMetrics.eligibleCount !== null ? (
+                        <p className="mt-1.5 text-[12px] text-[#17171d]/55">
+                          {audienceMetrics.eligibleCount}{" "}
+                          {audienceMetrics.eligibleCount === 1
+                            ? "destinatario elegible"
+                            : "destinatarios elegibles"}
+                          {audienceMetrics.excludedNoConsent > 0
+                            ? ` · ${audienceMetrics.excludedNoConsent} sin consentimiento`
+                            : ""}
+                        </p>
+                      ) : null}
                       {promo && (
                         <p className="mt-1.5 inline-flex items-center gap-1.5 text-[12px] text-[#c84b28]">
                           <Ticket className="h-3.5 w-3.5" />
@@ -818,11 +899,11 @@ export function NotificationCenter({
               className="rounded-lg border border-[#18181f]/12 bg-white px-3 py-1.5 text-[12.5px]"
             >
               <option value="ALL">Todos los estados</option>
-              <option value="PENDING">Pendiente</option>
+              <option value="PENDING">En cola</option>
               <option value="ACCEPTED">Aceptado por proveedor</option>
-              <option value="DELIVERED">Entregado</option>
-              <option value="FAILED">Fallido</option>
               <option value="SKIPPED">Omitido</option>
+              <option value="FAILED">Fallido</option>
+              <option value="DELIVERED">Entregado</option>
             </select>
           </div>
 
@@ -855,7 +936,12 @@ export function NotificationCenter({
                         })}
                       </td>
                       <td className="px-4 py-2.5 font-medium text-[#17171d]">
-                        {del.campaigns?.name ?? "Automatización"}
+                        <div>{del.campaigns?.name ?? "Automatización"}</div>
+                        {del.source && HISTORY_SOURCE_LABELS[del.source] && (
+                          <span className="font-mono text-[10px] uppercase tracking-[0.06em] text-[#17171d]/45">
+                            {HISTORY_SOURCE_LABELS[del.source]}
+                          </span>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 text-[#17171d]/75">
                         {del.customers?.full_name ?? "Cliente"}
@@ -864,7 +950,12 @@ export function NotificationCenter({
                         {del.channel}
                       </td>
                       <td className="px-4 py-2.5">
-                        <span className="rounded-full bg-[#fbf4f6] px-2 py-0.5 font-mono text-[10.5px]">
+                        <span
+                          className={`inline-flex rounded-full px-2 py-0.5 font-mono text-[10.5px] font-medium ${
+                            DELIVERY_STATUS_STYLES[del.status] ??
+                            "bg-[#fbf4f6] text-[#17171d]/75"
+                          }`}
+                        >
                           {DELIVERY_STATUS_LABELS[del.status] ?? del.status}
                         </span>
                         {del.last_error && (

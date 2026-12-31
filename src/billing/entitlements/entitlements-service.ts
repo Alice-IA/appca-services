@@ -1,5 +1,9 @@
 import type { InsForgeClient } from "@insforge/sdk";
-import { PulsoBackendError, createCorrelationId } from "@/lib/insforge/errors";
+import {
+  PulsoBackendError,
+  createCorrelationId,
+  normalizeInsForgeError,
+} from "@/lib/insforge/errors";
 import { uuidSchema } from "@/lib/validation/pulso-schemas";
 import {
   countActiveProductBranches,
@@ -697,14 +701,35 @@ export async function consumeUsage(params: {
     }
 
     if (rpcResp.error) {
-      const msg = String(rpcResp.error.message ?? "");
-      if (msg.includes("QUOTA_EXCEEDED") || msg.includes("PLAN_UPGRADE_REQUIRED") || msg.includes("SUBSCRIPTION_REQUIRED")) {
+      const errObj = rpcResp.error as { code?: unknown; message?: unknown };
+      const code = String(errObj.code ?? "");
+      const msg = String(errObj.message ?? "");
+      const lowerMsg = msg.toLowerCase();
+      if (
+        msg.includes("QUOTA_EXCEEDED") ||
+        msg.includes("PLAN_UPGRADE_REQUIRED") ||
+        msg.includes("SUBSCRIPTION_REQUIRED")
+      ) {
         throw new PulsoBackendError({
           code: "FORBIDDEN",
           status: 403,
           message: msg.replace(/^[A-Z_]+:\s*/, ""),
           correlationId,
         });
+      }
+      const isMissingRpc =
+        code === "PGRST202" ||
+        code === "42883" ||
+        lowerMsg.includes("could not find the function") ||
+        lowerMsg.includes("rpc_consume_product_feature_usage") ||
+        lowerMsg.includes("unexpected rpc") ||
+        lowerMsg === "not found";
+      if (!isMissingRpc) {
+        throw normalizeInsForgeError(
+          rpcResp.error,
+          "No fue posible confirmar el descuento de cuota del plan.",
+          correlationId
+        );
       }
     }
   }

@@ -41,6 +41,10 @@ import {
   type DemoSession,
 } from "@/lib/auth-session";
 import type { CardDraft } from "@/lib/card-builder-types";
+import {
+  clearAllBillingOverviewCache,
+  invalidateBillingOverviewCacheForBusiness,
+} from "@/lib/features/billing/billing-overview-cache";
 import type { SystemConfigStatus } from "@/lib/insforge/config-status";
 import type { BusinessRecord, MembershipRole } from "@/lib/types/domain";
 
@@ -302,6 +306,7 @@ export function DashboardShell() {
 
         if (!res.ok) {
           if (res.error.code === "UNAUTHORIZED") {
+            clearAllBillingOverviewCache();
             router.replace("/login");
             return;
           }
@@ -399,6 +404,7 @@ export function DashboardShell() {
   }, [loadBootstrap]);
 
   const handleLogout = async () => {
+    clearAllBillingOverviewCache();
     if (backendConfigured) {
       await apiRequest("/api/auth/logout", { method: "POST" }).catch(() => {});
     }
@@ -607,6 +613,7 @@ export function DashboardShell() {
       setBackendError(res.error.message);
       return;
     }
+    invalidateBillingOverviewCacheForBusiness(activeBusinessId);
     await loadBootstrap(activeBusinessId);
   };
 
@@ -636,6 +643,7 @@ export function DashboardShell() {
       setBackendError(res.error.message);
       return;
     }
+    invalidateBillingOverviewCacheForBusiness(activeBusinessId);
     await loadBootstrap(activeBusinessId);
   };
 
@@ -655,6 +663,7 @@ export function DashboardShell() {
       setBackendError(res.error.message);
       return;
     }
+    invalidateBillingOverviewCacheForBusiness(activeBusinessId);
     await loadBootstrap(activeBusinessId);
   };
 
@@ -979,7 +988,10 @@ export function DashboardShell() {
               onAddBranch={(branch) => void handleAddBranch(branch)}
               onSaveBranch={(updated) => handleSaveBranch(updated)}
               onDeleteBranch={(id) => void handleDeleteBranch(id)}
-              onAssignmentsChanged={() => void loadBootstrap(activeBusinessId)}
+              onAssignmentsChanged={() => {
+                invalidateBillingOverviewCacheForBusiness(activeBusinessId);
+                void loadBootstrap(activeBusinessId);
+              }}
             />
           ) : activeTab === "usuarios" ? (
             <DashboardUsers
@@ -1170,7 +1182,9 @@ export function DashboardShell() {
 
                 {activeTab === "facturacion" && (
                   <DashboardBilling
+                    key={`${session.email}:${activeBusinessId ?? "none"}`}
                     businessId={activeBusinessId}
+                    sessionKey={session.email}
                     activeRole={activeRole}
                     backendConfigured={backendConfigured}
                   />

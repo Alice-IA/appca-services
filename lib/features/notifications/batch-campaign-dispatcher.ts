@@ -62,7 +62,7 @@ export async function processCampaignDispatchOutboxEvent(params: {
   const campResp = await params.adminClient.database
     .from("campaigns")
     .select(
-      "id, business_id, name, title, message, status, channel_config, audience_config, businesses(name)"
+      "id, business_id, name, title, message, status, channel_config, audience_config, audience_snapshot, businesses(name)"
     )
     .eq("business_id", params.businessId)
     .eq("id", params.campaignId)
@@ -91,6 +91,18 @@ export async function processCampaignDispatchOutboxEvent(params: {
       skipped: 0,
       completedCampaign: false,
     };
+  }
+
+  // Hard guard: neither the general Outbox worker nor targeted single-campaign dispatch
+  // may send deliveries while the campaign's quota deduction has not been confirmed.
+  // Legacy campaigns created before `quota_consumed` tracking have `undefined` (allowed);
+  // any unconfirmed campaign explicitly holds `quota_consumed === false` (blocked).
+  const audienceSnapshot =
+    (camp.audience_snapshot as Record<string, unknown> | null) ?? null;
+  if (audienceSnapshot?.quota_consumed === false) {
+    throw new Error(
+      "QUOTA_NOT_CONFIRMED: La cuota mensual de la campaña no está confirmada; el despacho está bloqueado."
+    );
   }
 
   const businessName =

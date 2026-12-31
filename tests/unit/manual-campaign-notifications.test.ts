@@ -408,6 +408,69 @@ class CampaignTestDb {
           if (fnName === "rpc_consume_usage") {
             return { data: { allowed: true }, error: null };
           }
+          if (fnName === "rpc_launch_draft_campaign" && args) {
+            const businessId = String(args.p_business_id);
+            const campaignId = String(args.p_campaign_id);
+            const camp = this.campaigns.find(
+              (c) => c.business_id === businessId && c.id === campaignId
+            );
+            if (!camp) {
+              return { data: null, error: { message: "NOT_FOUND: Campaña no encontrada." } };
+            }
+            if (camp.status !== "DRAFT") {
+              return {
+                data: null,
+                error: { message: "CONFLICT: Solo pueden enviarse campañas en estado borrador." },
+              };
+            }
+            const recipients = Array.from(
+              new Set((args.p_recipient_ids as string[] | undefined) ?? [])
+            );
+            camp.status = recipients.length > 0 ? "DISPATCHING" : "COMPLETED";
+            camp.started_at = this.nowIso;
+            camp.audience_snapshot = {
+              eligible_count: recipients.length,
+              excluded_no_consent: Number(args.p_excluded_no_consent ?? 0),
+              quota_consumed: recipients.length > 0,
+            };
+            for (const cid of recipients) {
+              this.campaign_recipients.push({
+                id: randomUUID(),
+                business_id: businessId,
+                campaign_id: campaignId,
+                customer_id: cid,
+                eligibility_status: "ELIGIBLE",
+              });
+            }
+            if (recipients.length > 0) {
+              this.outbox_events.push({
+                id: randomUUID(),
+                business_id: businessId,
+                event_type: "campaign.dispatch.requested",
+                aggregate_type: "campaign",
+                aggregate_id: campaignId,
+                aggregate_version: 1,
+                status: "PENDING",
+                attempts: 0,
+                max_attempts: 8,
+                payload: {
+                  campaign_id: campaignId,
+                  channels: args.p_channel_config,
+                  recipient_count: recipients.length,
+                  quota_confirmed: true,
+                },
+                created_at: this.nowIso,
+              });
+            }
+            return {
+              data: {
+                idempotentReplay: false,
+                campaign: { ...camp },
+                quotaConsumed: recipients.length > 0,
+              },
+              error: null,
+            };
+          }
           if (fnName === "rpc_claim_outbox_events") {
             const batchSize = Number(args?.p_batch_size ?? 25);
             const claimable = this.outbox_events

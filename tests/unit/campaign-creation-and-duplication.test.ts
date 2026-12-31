@@ -182,7 +182,196 @@ class StrictEnumCampaignDb {
     return {
       database: {
         from: (table: string) => makeBuilder(table),
-        rpc: async () => ({ data: null, error: null }),
+        rpc: async (fnName: string, args?: Record<string, unknown>) => {
+          if (fnName !== "rpc_create_and_enqueue_campaign" || !args) {
+            return { data: null, error: null };
+          }
+          const snap = {
+            campaigns: structuredClone(this.campaigns),
+            promotions: structuredClone(this.promotions),
+            promotion_branches: structuredClone(this.promotion_branches),
+            campaign_recipients: structuredClone(this.campaign_recipients),
+            outbox_events: structuredClone(this.outbox_events),
+            audit_logs: structuredClone(this.audit_logs),
+          };
+          const restore = () => {
+            this.campaigns = snap.campaigns;
+            this.promotions = snap.promotions;
+            this.promotion_branches = snap.promotion_branches;
+            this.campaign_recipients = snap.campaign_recipients;
+            this.outbox_events = snap.outbox_events;
+            this.audit_logs = snap.audit_logs;
+          };
+
+          const audienceType = String(args.p_audience_type ?? "");
+          if (!PG_VALID_CAMPAIGN_AUDIENCE_ENUM.has(audienceType)) {
+            return {
+              data: null,
+              error: {
+                code: "22P02",
+                message: `invalid input value for enum campaign_audience_type: "${audienceType}"`,
+              },
+            };
+          }
+
+          if (this.failInsertTable === "campaigns") {
+            return {
+              data: null,
+              error: {
+                code: "23503",
+                message: "Simulated PostgreSQL failure inserting into campaigns",
+              },
+            };
+          }
+
+          const recipients = Array.from(
+            new Set((args.p_recipient_ids as string[] | undefined) ?? [])
+          );
+          const mode = String(args.p_dispatch_mode ?? "DRAFT");
+          const isLive = mode !== "DRAFT";
+          const shouldConsume = isLive && recipients.length > 0;
+          const status =
+            mode === "DRAFT"
+              ? "DRAFT"
+              : mode === "SCHEDULE" && recipients.length > 0
+                ? "SCHEDULED"
+                : mode === "SEND_NOW" && recipients.length > 0
+                  ? "DISPATCHING"
+                  : "COMPLETED";
+
+          const campRow: Record<string, unknown> = {
+            id: randomUUID(),
+            business_id: args.p_business_id,
+            name: args.p_name,
+            campaign_type: args.p_campaign_type,
+            audience_type: audienceType,
+            channel: args.p_channel,
+            title: args.p_title,
+            message: args.p_message,
+            audience_config: args.p_audience_config,
+            channel_config: args.p_channel_config,
+            audience_snapshot: {
+              segment:
+                (args.p_audience_config as Record<string, unknown> | null)
+                  ?.segment ?? "ALL",
+              eligible_count: recipients.length,
+              excluded_no_consent: Number(args.p_excluded_no_consent ?? 0),
+              quota_consumed: shouldConsume,
+            },
+            status,
+            created_at: "2026-12-30T06:00:00.000Z",
+            updated_at: "2026-12-30T06:00:00.000Z",
+          };
+          this.campaigns.push(campRow);
+
+          let promoRow: Record<string, unknown> | null = null;
+          const promoArg = args.p_promotion as Record<string, unknown> | null;
+          if (promoArg) {
+            if (this.failInsertTable === "promotions") {
+              restore();
+              return {
+                data: null,
+                error: {
+                  code: "23503",
+                  message:
+                    "Simulated PostgreSQL failure inserting into promotions",
+                },
+              };
+            }
+            promoRow = {
+              id: randomUUID(),
+              business_id: args.p_business_id,
+              campaign_id: campRow.id,
+              name: promoArg.name,
+              benefit_type: promoArg.benefitType,
+              status: isLive ? "ACTIVE" : "DRAFT",
+            };
+            this.promotions.push(promoRow);
+
+            const branchIds =
+              (args.p_promotion_branch_ids as string[] | undefined) ?? [];
+            if (branchIds.length > 0) {
+              if (this.failInsertTable === "promotion_branches") {
+                restore();
+                return {
+                  data: null,
+                  error: {
+                    code: "23503",
+                    message:
+                      "Simulated PostgreSQL failure inserting into promotion_branches",
+                  },
+                };
+              }
+              for (const bId of branchIds) {
+                this.promotion_branches.push({
+                  id: randomUUID(),
+                  business_id: args.p_business_id,
+                  promotion_id: promoRow.id,
+                  branch_id: bId,
+                });
+              }
+            }
+          }
+
+          if (shouldConsume) {
+            if (this.failInsertTable === "campaign_recipients") {
+              restore();
+              return {
+                data: null,
+                error: {
+                  code: "23503",
+                  message:
+                    "Simulated PostgreSQL failure inserting into campaign_recipients",
+                },
+              };
+            }
+            for (const cid of recipients) {
+              this.campaign_recipients.push({
+                id: randomUUID(),
+                business_id: args.p_business_id,
+                campaign_id: campRow.id,
+                customer_id: cid,
+                eligibility_status: "ELIGIBLE",
+              });
+            }
+
+            if (this.failInsertTable === "outbox_events") {
+              restore();
+              return {
+                data: null,
+                error: {
+                  code: "23503",
+                  message:
+                    "Simulated PostgreSQL failure inserting into outbox_events",
+                },
+              };
+            }
+            this.outbox_events.push({
+              id: randomUUID(),
+              business_id: args.p_business_id,
+              event_type: "campaign.dispatch.requested",
+              aggregate_type: "campaign",
+              aggregate_id: campRow.id,
+              payload: {
+                campaign_id: campRow.id,
+                promotion_id: promoRow?.id ?? null,
+                quota_confirmed: true,
+              },
+            });
+          }
+
+          return {
+            data: {
+              idempotentReplay: false,
+              campaign: campRow,
+              promotion: promoRow,
+              quotaConsumed: shouldConsume,
+              eligibleCount: recipients.length,
+              excludedNoConsent: Number(args.p_excluded_no_consent ?? 0),
+            },
+            error: null,
+          };
+        },
       },
     } as unknown as InsForgeClient;
   }

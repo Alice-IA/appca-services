@@ -10,11 +10,17 @@ import {
   RefreshCw,
   Sparkles,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   apiRequest,
   formatMinorCurrencyMxn,
 } from "@/lib/api/dashboard-client";
+import {
+  getBillingOverviewCache,
+  invalidateBillingOverviewCache,
+  setBillingOverviewCache,
+  shouldRevalidateBillingOverviewCache,
+} from "@/lib/features/billing/billing-overview-cache";
 import {
   PLAN_CATALOG_LIST,
   SUBSCRIPTION_STATUS_LABELS,
@@ -31,6 +37,7 @@ import type { MembershipRole } from "@/lib/types/domain";
 
 export interface DashboardBillingProps {
   businessId: string | null;
+  sessionKey?: string | null;
   activeRole: MembershipRole | null;
   backendConfigured: boolean;
 }
@@ -45,13 +52,23 @@ function formatMxnWhole(minor: number): string {
 
 export function DashboardBilling({
   businessId,
+  sessionKey = null,
   activeRole,
   backendConfigured,
 }: DashboardBillingProps) {
+  const initialCached =
+    backendConfigured && businessId
+      ? getBillingOverviewCache(sessionKey, businessId)?.data ?? null
+      : null;
+
   const [interval, setInterval] = useState<BillingInterval>("MONTHLY");
-  const [overview, setOverview] = useState<BillingOverviewPayload | null>(null);
+  const [overview, setOverview] = useState<BillingOverviewPayload | null>(
+    initialCached
+  );
   const [loading, setLoading] = useState(false);
+  const [revalidating, setRevalidating] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [refreshErrorMsg, setRefreshErrorMsg] = useState<string | null>(null);
   const [busyPlan, setBusyPlan] = useState<BillingPlanCode | null>(null);
   const [busyPortal, setBusyPortal] = useState(false);
   const [planChangeNotice, setPlanChangeNotice] = useState<string | null>(null);
@@ -63,59 +80,127 @@ export function DashboardBilling({
     amountMinor: number;
     changeType: "UPGRADE" | "DOWNGRADE";
   } | null>(null);
-  const [selectedRetainedBranches, setSelectedRetainedBranches] = useState<string[]>([]);
+  const [selectedRetainedBranches, setSelectedRetainedBranches] = useState<string[]>(() => {
+    if (!initialCached?.pendingDowngrade) return [];
+    return (
+      initialCached.pendingDowngrade.retainedBranchIds ??
+      initialCached.enabledProductBranches
+        .slice(0, initialCached.pendingDowngrade.targetMaxBranches)
+        .map((b) => b.branchId)
+    );
+  });
   const [savingDowngrade, setSavingDowngrade] = useState(false);
   const [downgradeSavedMsg, setDowngradeSavedMsg] = useState<string | null>(null);
+
+  const overviewRef = useRef<BillingOverviewPayload | null>(initialCached);
+  useEffect(() => {
+    overviewRef.current = overview;
+  }, [overview]);
 
   const isOwner = activeRole === "OWNER";
   const canCheckout = activeRole === "OWNER" || activeRole === "ADMIN";
 
+  const applyDowngradeSelection = useCallback((data: BillingOverviewPayload) => {
+    if (data.pendingDowngrade) {
+      const initialSelection =
+        data.pendingDowngrade.retainedBranchIds ??
+        data.enabledProductBranches
+          .slice(0, data.pendingDowngrade.targetMaxBranches)
+          .map((b) => b.branchId);
+      setSelectedRetainedBranches(initialSelection);
+    }
+  }, []);
+
   const loadOverview = useCallback(
-    async (signal?: AbortSignal) => {
+    async (options?: { signal?: AbortSignal; background?: boolean }) => {
       if (!backendConfigured || !businessId) return;
-      setLoading(true);
-      setErrorMsg(null);
+      const signal = options?.signal;
+      const hasExistingData = Boolean(
+        overviewRef.current ?? getBillingOverviewCache(sessionKey, businessId)?.data
+      );
+      const isBackground = Boolean(options?.background && hasExistingData);
+
+      if (isBackground) {
+        setRevalidating(true);
+      } else {
+        setLoading(true);
+        setErrorMsg(null);
+      }
+
       try {
         const res = await apiRequest<BillingOverviewPayload>(
           `/api/billing/overview?businessId=${encodeURIComponent(businessId)}`,
           { method: "GET", signal }
         );
         if (signal?.aborted) return;
+
         if (!res.ok) {
-          setErrorMsg(res.error.message);
-        } else {
-          setOverview(res.data);
-          if (res.data.pendingDowngrade) {
-            const initialSelection =
-              res.data.pendingDowngrade.retainedBranchIds ??
-              res.data.enabledProductBranches
-                .slice(0, res.data.pendingDowngrade.targetMaxBranches)
-                .map((b) => b.branchId);
-            setSelectedRetainedBranches(initialSelection);
+          if (hasExistingData) {
+            setRefreshErrorMsg(
+              "No se pudo actualizar el resumen de facturación. Mostrando los últimos datos consultados."
+            );
+          } else {
+            setErrorMsg(res.error.message);
           }
+          return;
+        }
+
+        setErrorMsg(null);
+        setRefreshErrorMsg(null);
+        const { changed, entry } = setBillingOverviewCache(
+          sessionKey,
+          businessId,
+          res.data
+        );
+        const nextData = entry?.data ?? res.data;
+
+        // Only replace displayed overview if no data was shown yet or the payload actually changed
+        if (!overviewRef.current || changed) {
+          overviewRef.current = nextData;
+          setOverview(nextData);
+          applyDowngradeSelection(nextData);
         }
       } catch (err) {
         if ((err as { name?: string })?.name === "AbortError") return;
-        setErrorMsg("No fue posible consultar el estado de facturación.");
+        if (hasExistingData) {
+          setRefreshErrorMsg(
+            "No se pudo actualizar el resumen de facturación. Mostrando los últimos datos consultados."
+          );
+        } else {
+          setErrorMsg("No fue posible consultar el estado de facturación.");
+        }
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (!signal?.aborted) {
+          if (isBackground) {
+            setRevalidating(false);
+          } else {
+            setLoading(false);
+          }
+        }
       }
     },
-    [backendConfigured, businessId]
+    [applyDowngradeSelection, backendConfigured, businessId, sessionKey]
   );
 
   useEffect(() => {
     if (!backendConfigured || !businessId) return;
+
+    const cachedEntry = getBillingOverviewCache(sessionKey, businessId);
+    const params =
+      typeof window !== "undefined"
+        ? new URLSearchParams(window.location.search)
+        : null;
+    const returnedFromCheckout = params?.get("billing") === "success";
+
+    if (!returnedFromCheckout && !shouldRevalidateBillingOverviewCache(cachedEntry)) {
+      return;
+    }
+
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
-      const params =
-        typeof window !== "undefined"
-          ? new URLSearchParams(window.location.search)
-          : null;
-      const returnedFromCheckout = params?.get("billing") === "success";
-
       void (async () => {
         if (returnedFromCheckout && isOwner) {
+          invalidateBillingOverviewCache(sessionKey, businessId);
           await apiRequest("/api/billing/reconcile", {
             method: "POST",
             body: JSON.stringify({ organizationId: businessId, businessId }),
@@ -128,14 +213,17 @@ export function DashboardBilling({
             window.history.replaceState({}, "", cleanUrl.pathname + cleanUrl.search);
           }
         }
-        await loadOverview(controller.signal);
+        await loadOverview({
+          signal: controller.signal,
+          background: Boolean(cachedEntry),
+        });
       })();
     }, 0);
     return () => {
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [backendConfigured, businessId, isOwner, loadOverview]);
+  }, [backendConfigured, businessId, isOwner, loadOverview, sessionKey]);
 
   const handleCheckout = async (planCode: BillingPlanCode, productCode = "loyalty") => {
     if (!businessId || !backendConfigured || !canCheckout) return;
@@ -190,7 +278,8 @@ export function DashboardBilling({
       }
       setPlanChangeNotice(res.data.message);
       setConfirmPlanChange(null);
-      await loadOverview();
+      invalidateBillingOverviewCache(sessionKey, businessId);
+      await loadOverview({ background: Boolean(overviewRef.current) });
     } catch {
       setErrorMsg("No fue posible procesar el cambio de plan. Intenta de nuevo.");
       setConfirmPlanChange(null);
@@ -225,8 +314,15 @@ export function DashboardBilling({
 
   const handleSyncAndReconcile = async () => {
     if (!businessId || !backendConfigured) return;
-    setLoading(true);
+    const hasExisting = Boolean(overviewRef.current);
+    if (hasExisting) {
+      setRevalidating(true);
+    } else {
+      setLoading(true);
+    }
     setErrorMsg(null);
+    setRefreshErrorMsg(null);
+    invalidateBillingOverviewCache(sessionKey, businessId);
     try {
       if (effectiveOverview?.hasBillingCustomer && effectiveOverview?.stripeConfigured) {
         await apiRequest("/api/billing/reconcile", {
@@ -234,9 +330,10 @@ export function DashboardBilling({
           body: JSON.stringify({ organizationId: businessId, businessId }),
         }).catch(() => {});
       }
-      await loadOverview();
+      await loadOverview({ background: hasExisting });
     } finally {
       setLoading(false);
+      setRevalidating(false);
     }
   };
 
@@ -261,7 +358,8 @@ export function DashboardBilling({
       setDowngradeSavedMsg(
         "Selección guardada. Tus sucursales actuales seguirán operando hasta la fecha efectiva del cambio."
       );
-      await loadOverview();
+      invalidateBillingOverviewCache(sessionKey, businessId);
+      await loadOverview({ background: Boolean(overviewRef.current) });
     } finally {
       setSavingDowngrade(false);
     }
@@ -298,8 +396,46 @@ export function DashboardBilling({
     ent?.entitlements?.["campaigns.manual_monthly_limit"]?.limit ??
     0;
 
+  const isBusySyncing = loading || revalidating;
+  const showInitialLoading = loading && !effectiveOverview;
+
+  if (showInitialLoading) {
+    return (
+      <div className="space-y-4" role="status" aria-label="Cargando resumen de facturación">
+        <div className="h-44 animate-pulse rounded-2xl border border-[#18181f]/8 bg-[#fcf9fa]" />
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+          <div className="h-64 animate-pulse rounded-2xl border border-[#18181f]/8 bg-[#fcf9fa]" />
+          <div className="h-64 animate-pulse rounded-2xl border border-[#18181f]/8 bg-[#fcf9fa]" />
+          <div className="h-64 animate-pulse rounded-2xl border border-[#18181f]/8 bg-[#fcf9fa]" />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
+      {refreshErrorMsg && effectiveOverview && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-50/85 px-4 py-3 text-[12.5px] text-amber-900"
+        >
+          <span className="inline-flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+            <span>{refreshErrorMsg}</span>
+          </span>
+          {backendConfigured && (
+            <button
+              type="button"
+              disabled={isBusySyncing}
+              onClick={() => void loadOverview({ background: true })}
+              className="cursor-pointer font-semibold underline disabled:opacity-50"
+            >
+              Reintentar
+            </button>
+          )}
+        </div>
+      )}
+
       {errorMsg && (
         <div
           role="alert"
@@ -309,7 +445,7 @@ export function DashboardBilling({
           {backendConfigured && (
             <button
               type="button"
-              onClick={() => void loadOverview()}
+              onClick={() => void loadOverview({ background: Boolean(effectiveOverview) })}
               className="cursor-pointer font-semibold underline"
             >
               Reintentar
@@ -353,12 +489,12 @@ export function DashboardBilling({
             </span>
             <button
               type="button"
-              disabled={loading}
+              disabled={isBusySyncing}
               onClick={() => void handleSyncAndReconcile()}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] border border-[#18181f]/14 bg-white px-3 py-1.5 text-[12px] font-medium text-[#17171d] hover:border-[#d94f26] disabled:opacity-45"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-              <span>{loading ? "Sincronizando..." : "Sincronizar con Stripe"}</span>
+              <RefreshCw className={`h-3.5 w-3.5 ${isBusySyncing ? "animate-spin" : ""}`} />
+              <span>{isBusySyncing ? "Sincronizando..." : "Sincronizar con Stripe"}</span>
             </button>
           </div>
         )}
@@ -412,14 +548,14 @@ export function DashboardBilling({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={loading}
+                disabled={isBusySyncing}
                 onClick={() => void handleSyncAndReconcile()}
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-[8px] border border-[#18181f]/12 bg-white px-3 py-2 text-[12.5px] font-medium text-[#17171d]/75 hover:border-[#d94f26]"
               >
                 <RefreshCw
-                  className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
+                  className={`h-3.5 w-3.5 ${isBusySyncing ? "animate-spin" : ""}`}
                 />
-                <span>Sincronizar</span>
+                <span>{revalidating ? "Actualizando..." : "Sincronizar"}</span>
               </button>
 
               {effectiveOverview?.hasBillingCustomer && (
