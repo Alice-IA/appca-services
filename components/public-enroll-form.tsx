@@ -55,6 +55,13 @@ interface EnrollmentSuccessData {
   };
   qrCardToken: string;
   alreadyEnrolled: boolean;
+  walletPromotionalConsentToken?: string | null;
+}
+
+export function formatWalletPromotionalConsentLabel(
+  businessName: string
+): string {
+  return `Quiero recibir promociones y cupones de ${businessName} en mi Wallet`;
 }
 
 const INPUT_CLASS =
@@ -72,8 +79,7 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
   const [birthDate, setBirthDate] = useState("");
-  const [emailPromotional, setEmailPromotional] = useState(true);
-  const [walletUpdates, setWalletUpdates] = useState(true);
+  const [walletPromotional, setWalletPromotional] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -115,6 +121,7 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
     const load = async () => {
       setLoading(true);
       setLoadError(null);
+      setWalletPromotional(false);
       const res = await apiRequest<PublicProgramInfo>(
         `/api/loyalty/enroll/${encodeURIComponent(slug)}`,
         { method: "GET" }
@@ -148,8 +155,7 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
           phone: phone.trim() || undefined,
           birthDate: birthDate.trim() || undefined,
           consents: {
-            emailPromotional,
-            walletUpdates,
+            walletPromotional,
           },
         }),
       });
@@ -269,6 +275,8 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
             businessId: enrolled.loyaltyAccount.business_id,
             loyaltyAccountId: enrolled.loyaltyAccount.id,
             qrCardToken: enrolled.qrCardToken,
+            walletPromotionalConsentToken:
+              enrolled.walletPromotionalConsentToken ?? undefined,
           },
           options
         );
@@ -310,6 +318,8 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
             businessId: enrolled.loyaltyAccount.business_id,
             loyaltyAccountId: enrolled.loyaltyAccount.id,
             qrCardToken: enrolled.qrCardToken,
+            walletPromotionalConsentToken:
+              enrolled.walletPromotionalConsentToken ?? undefined,
           }
         );
 
@@ -691,29 +701,20 @@ export function PublicEnrollForm({ slug }: { slug: string }) {
                 </div>
               </div>
 
-              <div className="space-y-2 rounded-xl bg-[#fcf9fa] p-3.5 text-[12.5px] text-[#17171d]/75">
-                <label className="flex cursor-pointer items-start gap-2.5">
+              <div className="rounded-xl bg-[#fcf9fa] p-3.5 text-[12.5px] text-[#17171d]/75">
+                <label
+                  htmlFor="enroll-wallet-promotional"
+                  className="flex cursor-pointer items-start gap-2.5"
+                >
                   <input
+                    id="enroll-wallet-promotional"
                     type="checkbox"
-                    checked={walletUpdates}
-                    onChange={(e) => setWalletUpdates(e.target.checked)}
+                    checked={walletPromotional}
+                    onChange={(e) => setWalletPromotional(e.target.checked)}
                     className="mt-0.5 accent-[#d94f26]"
                   />
                   <span>
-                    Acepto recibir avisos operativos de mi saldo y recompensas en
-                    Wallet.
-                  </span>
-                </label>
-                <label className="flex cursor-pointer items-start gap-2.5">
-                  <input
-                    type="checkbox"
-                    checked={emailPromotional}
-                    onChange={(e) => setEmailPromotional(e.target.checked)}
-                    className="mt-0.5 accent-[#d94f26]"
-                  />
-                  <span>
-                    Quiero recibir promociones y cupones de {program.businessName}{" "}
-                    por correo.
+                    {formatWalletPromotionalConsentLabel(program.businessName)}
                   </span>
                 </label>
               </div>

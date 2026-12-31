@@ -109,6 +109,7 @@ export interface WalletEnrollmentTarget {
   businessId?: string;
   loyaltyAccountId: string;
   qrCardToken: string;
+  walletPromotionalConsentToken?: string | null;
 }
 
 export type WalletIssuanceResult =
@@ -163,6 +164,12 @@ async function defaultRequestGoogleLink(
       loyaltyAccountId: target.loyaltyAccountId,
       qrCardToken: target.qrCardToken,
       platform: "GOOGLE",
+      ...(target.walletPromotionalConsentToken
+        ? {
+            walletPromotionalConsentToken:
+              target.walletPromotionalConsentToken,
+          }
+        : {}),
     }),
   });
 
@@ -241,6 +248,12 @@ export function createWalletIssuanceController(deps?: WalletIssuanceDeps) {
           businessId: target.businessId,
           loyaltyAccountId: target.loyaltyAccountId,
           qrCardToken: target.qrCardToken,
+          ...(target.walletPromotionalConsentToken
+            ? {
+                walletPromotionalConsentToken:
+                  target.walletPromotionalConsentToken,
+              }
+            : {}),
         });
         if (!result.ok) {
           return {

@@ -15,12 +15,14 @@ import {
   computeOperationFingerprint,
   resolvePublishedWelcomeBonus,
 } from "./rules-calculator";
+import { signWalletPromotionalConsentToken } from "./wallet-promotional-consent";
 
 export interface EnrollmentResult {
   customerId: string;
   loyaltyAccount: LoyaltyAccountRecord;
   qrCardToken: string;
   alreadyEnrolled: boolean;
+  walletPromotionalConsentToken: string | null;
 }
 
 const WELCOME_BONUS_SYSTEM_USERNAME = "appca_welcome_system";
@@ -795,8 +797,17 @@ export async function enrollCustomerInProgram(params: {
         );
       }
 
-      // Record communication consents
+      // Record operational communication consents only.
+      // - Balance/reward operational Wallet updates are preserved (GRANTED by default).
+      // - Email promotional consent is NEVER enabled during enrollment.
+      // - Wallet PROMOTIONAL consent is NEVER granted here before the customer selects
+      //   Apple Wallet or Google Wallet; when opted in, a signed token bound to this
+      //   enrollment & QR token allows `POST /api/wallet/issue` to record PROMOTIONAL
+      //   strictly for the platform the customer chooses when issuing their pass.
+      // - Prior permissions (operational or legacy email) are NEVER converted into
+      //   Wallet PROMOTIONAL consent.
       const nowIso = new Date().toISOString();
+      const walletOperationalGranted = parsed.consents.walletUpdates ?? true;
       const consentRows = [
         {
           business_id: businessId,
@@ -811,22 +822,11 @@ export async function enrollCustomerInProgram(params: {
         {
           business_id: businessId,
           customer_id: customerId,
-          channel: "EMAIL",
-          purpose: "PROMOTIONAL",
-          consent_status:
-            emailNormalized && parsed.consents.emailPromotional ? "GRANTED" : "REVOKED",
-          granted_at: emailNormalized && parsed.consents.emailPromotional ? nowIso : null,
-          revoked_at: emailNormalized && parsed.consents.emailPromotional ? null : nowIso,
-          source: "enrollment_form",
-        },
-        {
-          business_id: businessId,
-          customer_id: customerId,
           channel: "APPLE_WALLET",
           purpose: "OPERATIONAL",
-          consent_status: parsed.consents.walletUpdates ? "GRANTED" : "REVOKED",
-          granted_at: parsed.consents.walletUpdates ? nowIso : null,
-          revoked_at: parsed.consents.walletUpdates ? null : nowIso,
+          consent_status: walletOperationalGranted ? "GRANTED" : "REVOKED",
+          granted_at: walletOperationalGranted ? nowIso : null,
+          revoked_at: walletOperationalGranted ? null : nowIso,
           source: "enrollment_form",
         },
         {
@@ -834,17 +834,26 @@ export async function enrollCustomerInProgram(params: {
           customer_id: customerId,
           channel: "GOOGLE_WALLET",
           purpose: "OPERATIONAL",
-          consent_status: parsed.consents.walletUpdates ? "GRANTED" : "REVOKED",
-          granted_at: parsed.consents.walletUpdates ? nowIso : null,
-          revoked_at: parsed.consents.walletUpdates ? null : nowIso,
+          consent_status: walletOperationalGranted ? "GRANTED" : "REVOKED",
+          granted_at: walletOperationalGranted ? nowIso : null,
+          revoked_at: walletOperationalGranted ? null : nowIso,
           source: "enrollment_form",
         },
       ];
 
-      // Upsert consents safely
+      // Upsert operational consents safely
       await params.adminClient.database
         .from("customer_consents")
         .upsert(consentRows, { onConflict: "business_id,customer_id,channel,purpose" });
+
+      const walletPromotionalConsentToken = parsed.consents.walletPromotional
+        ? signWalletPromotionalConsentToken({
+            businessId,
+            customerId,
+            loyaltyAccountId: account.id,
+            qrCardTokenHash: tokenHash,
+          })
+        : null;
 
       // Emit outbox events for async Wallet issuance & welcome workflows
       if (!alreadyEnrolled) {
@@ -887,6 +896,7 @@ export async function enrollCustomerInProgram(params: {
         loyaltyAccount: account,
         qrCardToken: rawToken,
         alreadyEnrolled,
+        walletPromotionalConsentToken,
       };
     }
   );

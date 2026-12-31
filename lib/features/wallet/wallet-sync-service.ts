@@ -1,5 +1,6 @@
 import type { InsForgeClient } from "@insforge/sdk";
 import { PulsoBackendError, normalizeInsForgeError } from "@/lib/insforge/errors";
+import { recordWalletPlatformPromotionalConsent } from "@/lib/features/loyalty/wallet-promotional-consent";
 import { generateOpaqueToken } from "@/lib/security/pin";
 import type { LoyaltyProgramType } from "@/lib/types/domain";
 import {
@@ -1107,6 +1108,7 @@ export async function issueGoogleWalletSaveLink(params: {
   businessId: string;
   loyaltyAccountId: string;
   qrCardToken: string;
+  walletPromotionalConsentToken?: string | null;
   origins?: string[];
   env?: Record<string, string | undefined>;
 }): Promise<{
@@ -1150,29 +1152,51 @@ export async function issueGoogleWalletSaveLink(params: {
     .maybeSingle();
 
   const nowIso = new Date().toISOString();
-  if (existing.data?.id) {
-    await params.adminClient.database
-      .from("wallet_passes")
-      .update({
-        external_identifier: objectId,
-        status: ctx.active ? "ACTIVE" : "REVOKED",
-        last_synced_version: ctx.balanceVersion,
-        last_synced_at: nowIso,
-      })
-      .eq("id", existing.data.id);
-  } else {
-    await params.adminClient.database.from("wallet_passes").insert([
-      {
-        business_id: params.businessId,
-        loyalty_account_id: ctx.loyaltyAccountId,
-        platform: "GOOGLE",
-        external_identifier: objectId,
-        serial_number: ctx.serialNumber,
-        status: ctx.active ? "ACTIVE" : "REVOKED",
-        last_synced_version: ctx.balanceVersion,
-        last_synced_at: nowIso,
-      },
-    ]);
+  const passWriteResp = existing.data?.id
+    ? await params.adminClient.database
+        .from("wallet_passes")
+        .update({
+          external_identifier: objectId,
+          status: ctx.active ? "ACTIVE" : "REVOKED",
+          last_synced_version: ctx.balanceVersion,
+          last_synced_at: nowIso,
+        })
+        .eq("id", existing.data.id)
+    : await params.adminClient.database.from("wallet_passes").insert([
+        {
+          business_id: params.businessId,
+          loyalty_account_id: ctx.loyaltyAccountId,
+          platform: "GOOGLE",
+          external_identifier: objectId,
+          serial_number: ctx.serialNumber,
+          status: ctx.active ? "ACTIVE" : "REVOKED",
+          last_synced_version: ctx.balanceVersion,
+          last_synced_at: nowIso,
+        },
+      ]);
+
+  if (passWriteResp?.error) {
+    throw normalizeInsForgeError(
+      passWriteResp.error,
+      "No fue posible registrar el pase de Google Wallet."
+    );
+  }
+
+  if (params.walletPromotionalConsentToken) {
+    const consentEnv =
+      params.env?.PULSO_OPERATOR_SESSION_SECRET || params.env?.INSFORGE_API_KEY
+        ? params.env
+        : undefined;
+    await recordWalletPlatformPromotionalConsent({
+      adminClient: params.adminClient,
+      businessId: params.businessId,
+      customerId: ctx.customerId,
+      loyaltyAccountId: ctx.loyaltyAccountId,
+      qrCardToken: params.qrCardToken,
+      platform: "GOOGLE",
+      consentToken: params.walletPromotionalConsentToken,
+      env: consentEnv,
+    });
   }
 
   return {
@@ -1284,6 +1308,7 @@ export async function issueAppleWalletPass(params: {
   businessId: string;
   loyaltyAccountId: string;
   qrCardToken: string;
+  walletPromotionalConsentToken?: string | null;
   env?: Record<string, string | undefined>;
   requestOrigin?: string | null;
   fetchImpl?: typeof fetch;
@@ -1432,6 +1457,24 @@ export async function issueAppleWalletPass(params: {
             throw makeSanitizedPersistenceError(params.correlationId);
           }
         }
+      }
+
+      if (params.walletPromotionalConsentToken) {
+        const consentEnv =
+          params.env?.PULSO_OPERATOR_SESSION_SECRET || params.env?.INSFORGE_API_KEY
+            ? params.env
+            : undefined;
+        await recordWalletPlatformPromotionalConsent({
+          adminClient: params.adminClient,
+          businessId: params.businessId,
+          customerId: ctx.customerId,
+          loyaltyAccountId: ctx.loyaltyAccountId,
+          qrCardToken: params.qrCardToken,
+          platform: "APPLE",
+          consentToken: params.walletPromotionalConsentToken,
+          correlationId: params.correlationId,
+          env: consentEnv,
+        });
       }
 
       return {

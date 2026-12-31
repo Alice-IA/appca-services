@@ -26,6 +26,7 @@ const issueWalletSchema = z.object({
   loyaltyAccountId: uuidSchema,
   qrCardToken: z.string().trim().min(16).max(128),
   platform: z.enum(["GOOGLE", "APPLE"]).default("GOOGLE"),
+  walletPromotionalConsentToken: z.string().trim().min(16).max(256).optional(),
 });
 
 function resolveAllowedOrigins(request: Request): string[] {
@@ -81,6 +82,7 @@ export async function POST(request: Request): Promise<Response> {
       .maybeSingle();
 
     let resolvedBusinessId: string;
+    let authorizedByQrToken = false;
 
     if (tokenResp.data?.business_id) {
       const tokenBusinessId = String(tokenResp.data.business_id);
@@ -92,6 +94,7 @@ export async function POST(request: Request): Promise<Response> {
         });
       }
       resolvedBusinessId = tokenBusinessId;
+      authorizedByQrToken = true;
     } else {
       if (!parsed.businessId) {
         throw new PulsoBackendError({
@@ -135,6 +138,9 @@ export async function POST(request: Request): Promise<Response> {
         businessId: resolvedBusinessId,
         loyaltyAccountId: parsed.loyaltyAccountId,
         qrCardToken: parsed.qrCardToken,
+        walletPromotionalConsentToken: authorizedByQrToken
+          ? parsed.walletPromotionalConsentToken
+          : undefined,
         requestOrigin: extractPublicHttpsOriginFromRequest(request),
         correlationId,
       });
@@ -155,6 +161,9 @@ export async function POST(request: Request): Promise<Response> {
       businessId: resolvedBusinessId,
       loyaltyAccountId: parsed.loyaltyAccountId,
       qrCardToken: parsed.qrCardToken,
+      walletPromotionalConsentToken: authorizedByQrToken
+        ? parsed.walletPromotionalConsentToken
+        : undefined,
       origins: resolveAllowedOrigins(request),
     });
 

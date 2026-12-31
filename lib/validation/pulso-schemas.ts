@@ -169,10 +169,13 @@ export const customerEnrollmentSchema = z
     birthDate: optionalBirthDateSchema,
     consents: z
       .object({
-        emailPromotional: z.boolean().default(false),
-        walletUpdates: z.boolean().default(true),
+        walletPromotional: z.boolean().default(false),
+        // Legacy optional fields kept for backward-compatible parsing only;
+        // emailPromotional is never granted on enrollment and never converted to Wallet promo.
+        emailPromotional: z.boolean().optional(),
+        walletUpdates: z.boolean().optional(),
       })
-      .default({ emailPromotional: false, walletUpdates: true }),
+      .default({ walletPromotional: false }),
   })
   .refine(
     (data) => Boolean(data.email || normalizePhoneToE164(data.phone)),

@@ -39,6 +39,7 @@ export async function requestAppleWalletPassBlob(params: {
   businessId?: string;
   loyaltyAccountId: string;
   qrCardToken: string;
+  walletPromotionalConsentToken?: string | null;
   fetchImpl?: typeof fetch;
 }): Promise<ApplePassFetchOutcome> {
   const fetchImpl = params.fetchImpl ?? fetch;
@@ -55,6 +56,12 @@ export async function requestAppleWalletPassBlob(params: {
         loyaltyAccountId: params.loyaltyAccountId,
         qrCardToken: params.qrCardToken,
         platform: "APPLE",
+        ...(params.walletPromotionalConsentToken
+          ? {
+              walletPromotionalConsentToken:
+                params.walletPromotionalConsentToken,
+            }
+          : {}),
       }),
     });
 
