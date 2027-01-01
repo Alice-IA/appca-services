@@ -6,6 +6,14 @@ import {
 } from "@/src/billing/entitlements";
 import { requirePermission } from "@/src/core/permissions";
 import { promotionConfigSchema } from "@/lib/features/coupons/coupon-engine-service";
+import {
+  PHASE1_AUTOMATION_TRIGGERS,
+  isPhase1AutomationTrigger,
+  normalizePhase1AutomationRow,
+  sanitizeBusinessTimezone,
+  savePhase1AutomationRule,
+  type Phase1AutomationRule,
+} from "@/lib/features/notifications/automation-rules";
 import { getChannelProviderReadiness } from "@/lib/features/notifications/notification-guards";
 import {
   PulsoBackendError,
@@ -1015,8 +1023,10 @@ export async function getNotificationCenterData(params: {
     GOOGLE_WALLET: { configured: boolean; note: string };
     APPLE_WALLET: { configured: boolean; note: string };
   };
+  businessTimezone: string;
   campaigns: Array<Record<string, unknown>>;
   automations: Array<Record<string, unknown>>;
+  phase1Automations: Phase1AutomationRule[];
   deliveries: UnifiedNotificationHistoryRow[];
 }> {
   const correlationId = params.correlationId ?? createCorrelationId();
@@ -1045,6 +1055,7 @@ export async function getNotificationCenterData(params: {
 
   const [
     entitlements,
+    businessResp,
     campaignsResp,
     automationsResp,
     rawDeliveries,
@@ -1059,6 +1070,11 @@ export async function getNotificationCenterData(params: {
       productCode: "loyalty",
       correlationId,
     }),
+    params.adminClient.database
+      .from("businesses")
+      .select("id, timezone")
+      .eq("id", businessId)
+      .maybeSingle(),
     params.adminClient.database
       .from("campaigns")
       .select(
@@ -1161,6 +1177,17 @@ export async function getNotificationCenterData(params: {
   const googleR = getChannelProviderReadiness("GOOGLE_WALLET");
   const appleR = getChannelProviderReadiness("APPLE_WALLET");
 
+  const rawAutomations = (automationsResp.data ?? []) as Array<Record<string, unknown>>;
+  const byTrigger = new Map<string, Record<string, unknown>>();
+  for (const row of rawAutomations) {
+    if (typeof row.trigger_type === "string") {
+      byTrigger.set(row.trigger_type, row);
+    }
+  }
+  const businessTimezone = sanitizeBusinessTimezone(
+    (businessResp.data as { timezone?: string } | null)?.timezone
+  );
+
   return {
     summary: {
       days,
@@ -1191,8 +1218,16 @@ export async function getNotificationCenterData(params: {
         note: appleR.reason ?? "Listo",
       },
     },
+    businessTimezone,
     campaigns: campaignsList,
-    automations: (automationsResp.data ?? []) as Array<Record<string, unknown>>,
+    automations: rawAutomations,
+    phase1Automations: PHASE1_AUTOMATION_TRIGGERS.map((trigger) =>
+      normalizePhase1AutomationRow(
+        businessId,
+        trigger,
+        byTrigger.get(trigger) ?? null
+      )
+    ),
     deliveries: unifiedHistory.rows,
   };
 }
@@ -1204,6 +1239,31 @@ export async function upsertNotificationAutomation(params: {
   correlationId?: string;
 }): Promise<Record<string, unknown>> {
   const correlationId = params.correlationId ?? createCorrelationId();
+  const rawInput =
+    params.input && typeof params.input === "object"
+      ? (params.input as Record<string, unknown>)
+      : null;
+
+  if (rawInput && isPhase1AutomationTrigger(rawInput.triggerType)) {
+    const saved = await savePhase1AutomationRule({
+      adminClient: params.adminClient,
+      actorUserId: params.actorUserId,
+      input: params.input,
+      correlationId,
+    });
+    return {
+      id: saved.id,
+      business_id: saved.businessId,
+      trigger_type: saved.triggerType,
+      enabled: saved.enabled,
+      conditions: saved.conditions,
+      template_config: saved.templateConfig,
+      channel_config: saved.channelConfig,
+      updated_at: saved.updatedAt,
+      normalized: saved,
+    };
+  }
+
   const parsed = upsertAutomationSchema.parse(params.input);
 
   await requireBusinessRole({

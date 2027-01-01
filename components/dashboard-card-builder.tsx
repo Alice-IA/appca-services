@@ -2,6 +2,7 @@
 
 import { useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { DashboardCardPreview } from "@/components/dashboard-card-preview";
+import { Phase1AutomationsPanel } from "@/components/notifications/phase1-automations-panel";
 import {
   buildAutoTerms,
   createDefaultCardDraft,
@@ -1628,282 +1629,40 @@ export function DashboardCardBuilder({
             )}
 
             {/* ==============================================================
-                STEP 4: NOTIFICACIONES (Matches Image 6)
+                STEP 4: NOTIFICACIONES (Unified Phase 1 rules — single source of truth)
                 ============================================================== */}
             {step === 4 && (
               <div className="space-y-6">
                 <div>
                   <p className={SECTION_LABEL_CLASS}>
-                    Notificaciones automáticas
+                    Automatizaciones activas (Fase 1: Cumpleaños y Última visita)
                   </p>
-                  <p className="mt-2 text-[12.5px] text-[#17171d]/55">
-                    Envía notificaciones automáticamente a tus clientes directo
-                    a su Wallet.
+                  <p className="mt-2 text-[12.5px] text-[#17171d]/60">
+                    Estas reglas se guardan una sola vez por negocio y se
+                    comparten directamente con el Centro de Notificaciones para
+                    evitar ajustes contradictorios. Por defecto permanecen
+                    apagadas hasta que pruebes y guardes cada regla.
                   </p>
 
-                  <div className="mt-4 space-y-5">
-                    {/* Cumpleaños */}
-                    <div className="space-y-2.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateDraft("notifications", {
-                            ...draft.notifications,
-                            birthdayEnabled:
-                              !draft.notifications.birthdayEnabled,
-                          })
-                        }
-                        className="flex cursor-pointer items-center gap-2.5 text-[14px] font-semibold text-[#17171d]"
-                      >
-                        <CheckSquare
-                          checked={draft.notifications.birthdayEnabled}
-                        />
-                        <span>Cumpleaños</span>
-                      </button>
-                      {draft.notifications.birthdayEnabled && (
-                        <div className="ml-6 space-y-2.5">
-                          <div className="max-w-[180px]">
-                            <label className="mb-1 block text-[11.5px] text-[#17171d]/55">
-                              Días antes del cumpleaños
-                            </label>
-                            <input
-                              type="number"
-                              min={0}
-                              max={30}
-                              value={draft.notifications.birthdayDaysBefore}
-                              onChange={(e) =>
-                                updateDraft("notifications", {
-                                  ...draft.notifications,
-                                  birthdayDaysBefore:
-                                    Number(e.target.value) || 0,
-                                })
-                              }
-                              className={INPUT_CLASS}
-                            />
-                          </div>
-                          <div>
-                            <label className="mb-1 block text-[11.5px] text-[#17171d]/55">
-                              Mensaje
-                            </label>
-                            <input
-                              type="text"
-                              value={draft.notifications.birthdayMessage}
-                              onChange={(e) =>
-                                updateDraft("notifications", {
-                                  ...draft.notifications,
-                                  birthdayMessage: e.target.value,
-                                })
-                              }
-                              className={INPUT_CLASS}
-                            />
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Recordatorio de última visita */}
-                    <div className="space-y-2.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateDraft("notifications", {
-                            ...draft.notifications,
-                            inactivityEnabled:
-                              !draft.notifications.inactivityEnabled,
-                          })
-                        }
-                        className="flex cursor-pointer items-center gap-2.5 text-[14px] font-semibold text-[#17171d]"
-                      >
-                        <CheckSquare
-                          checked={draft.notifications.inactivityEnabled}
-                        />
-                        <span>Recordatorio de última visita</span>
-                      </button>
-                      {draft.notifications.inactivityEnabled && (
-                        <div className="ml-6 space-y-2.5">
-                          <div className="max-w-[180px]">
-                            <label className="mb-1 block text-[11.5px] text-[#17171d]/55">
-                              Días desde la última visita
-                            </label>
-                            <input
-                              type="number"
-                              min={1}
-                              max={180}
-                              value={draft.notifications.inactivityDays}
-                              onChange={(e) =>
-                                updateDraft("notifications", {
-                                  ...draft.notifications,
-                                  inactivityDays: Math.max(
-                                    1,
-                                    Number(e.target.value) || 1,
-                                  ),
-                                })
-                              }
-                              className={INPUT_CLASS}
-                            />
-                          </div>
-                          <div>
-                            <label className="mb-1 block text-[11.5px] text-[#17171d]/55">
-                              Mensaje
-                            </label>
-                            <input
-                              type="text"
-                              value={draft.notifications.inactivityMessage}
-                              onChange={(e) =>
-                                updateDraft("notifications", {
-                                  ...draft.notifications,
-                                  inactivityMessage: e.target.value,
-                                })
-                              }
-                              className={INPUT_CLASS}
-                            />
-                          </div>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Vencimiento de tarjeta */}
-                    <div className="space-y-2.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateDraft("notifications", {
-                            ...draft.notifications,
-                            expiryEnabled: !draft.notifications.expiryEnabled,
-                          })
-                        }
-                        className="flex cursor-pointer items-center gap-2.5 text-[14px] font-semibold text-[#17171d]"
-                      >
-                        <CheckSquare
-                          checked={draft.notifications.expiryEnabled}
-                        />
-                        <span>Vencimiento de tarjeta</span>
-                      </button>
-                      {draft.notifications.expiryEnabled && (
-                        <div className="ml-6">
-                          <label className="mb-1 block text-[11.5px] text-[#17171d]/55">
-                            Mensaje
-                          </label>
-                          <input
-                            type="text"
-                            value={draft.notifications.expiryMessage}
-                            onChange={(e) =>
-                              updateDraft("notifications", {
-                                ...draft.notifications,
-                                expiryMessage: e.target.value,
-                              })
-                            }
-                            className={INPUT_CLASS}
-                          />
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Al comprar */}
-                    <div className="space-y-2.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateDraft("notifications", {
-                            ...draft.notifications,
-                            purchaseEnabled:
-                              !draft.notifications.purchaseEnabled,
-                          })
-                        }
-                        className="flex cursor-pointer items-center gap-2.5 text-[14px] font-semibold text-[#17171d]"
-                      >
-                        <CheckSquare
-                          checked={draft.notifications.purchaseEnabled}
-                        />
-                        <span>Al comprar</span>
-                      </button>
-                      {draft.notifications.purchaseEnabled && (
-                        <div className="ml-6">
-                          <label className="mb-1 block text-[11.5px] text-[#17171d]/55">
-                            Mensaje
-                          </label>
-                          <input
-                            type="text"
-                            value={draft.notifications.purchaseMessage}
-                            onChange={(e) =>
-                              updateDraft("notifications", {
-                                ...draft.notifications,
-                                purchaseMessage: e.target.value,
-                              })
-                            }
-                            className={INPUT_CLASS}
-                          />
-                        </div>
-                      )}
-                    </div>
+                  <div className="mt-4">
+                    <Phase1AutomationsPanel
+                      businessId={businessId}
+                      backendConfigured={backendConfigured}
+                      compact
+                    />
                   </div>
                 </div>
 
-                {/* Notificaciones geolocalizadas */}
-                <div>
-                  <p className={SECTION_LABEL_CLASS}>
-                    Notificaciones geolocalizadas
+                {/* Próximas fases — claramente deshabilitadas para no contradecir ni confundir */}
+                <div className="rounded-2xl border border-[#18181f]/8 bg-[#fcf9fa] p-4">
+                  <p className="text-[12px] font-semibold text-[#17171d]/65">
+                    Próximas fases (no activas en esta versión)
                   </p>
-                  <p className="mt-2 text-[12.5px] text-[#17171d]/55">
-                    Envía un aviso cuando el cliente pase cerca de tu negocio.
+                  <p className="mt-1 text-[11.5px] leading-relaxed text-[#17171d]/50">
+                    Vencimiento de tarjeta, avisos al comprar y notificaciones
+                    geolocalizadas se habilitarán en fases posteriores y
+                    permanecen apagadas.
                   </p>
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      updateDraft("notifications", {
-                        ...draft.notifications,
-                        geoEnabled: !draft.notifications.geoEnabled,
-                      })
-                    }
-                    className="mt-3 flex cursor-pointer items-center gap-2.5 text-[14px] font-semibold text-[#17171d]"
-                  >
-                    <CheckSquare checked={draft.notifications.geoEnabled} />
-                    <span>Activar notificaciones geolocalizadas</span>
-                  </button>
-
-                  {draft.notifications.geoEnabled && (
-                    <div className="mt-3 ml-6 grid grid-cols-1 gap-3 sm:grid-cols-[150px_1fr]">
-                      <div>
-                        <label className="mb-1 block text-[11.5px] text-[#17171d]/55">
-                          Radio (metros)
-                        </label>
-                        <input
-                          type="number"
-                          min={50}
-                          max={2000}
-                          step={50}
-                          value={draft.notifications.geoRadiusMeters}
-                          onChange={(e) =>
-                            updateDraft("notifications", {
-                              ...draft.notifications,
-                              geoRadiusMeters: Math.max(
-                                50,
-                                Number(e.target.value) || 300,
-                              ),
-                            })
-                          }
-                          className={INPUT_CLASS}
-                        />
-                      </div>
-                      <div>
-                        <label className="mb-1 block text-[11.5px] text-[#17171d]/55">
-                          Mensaje al acercarse
-                        </label>
-                        <input
-                          type="text"
-                          value={draft.notifications.geoMessage}
-                          onChange={(e) =>
-                            updateDraft("notifications", {
-                              ...draft.notifications,
-                              geoMessage: e.target.value,
-                            })
-                          }
-                          className={INPUT_CLASS}
-                        />
-                      </div>
-                    </div>
-                  )}
                 </div>
               </div>
             )}

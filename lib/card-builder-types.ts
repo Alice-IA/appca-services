@@ -172,24 +172,24 @@ export function createDefaultCardDraft(
     terms: "",
 
     notifications: {
-      birthdayEnabled: true,
-      birthdayDaysBefore: 7,
+      birthdayEnabled: false,
+      birthdayDaysBefore: 0,
       birthdayMessage:
-        "¡Feliz cumpleaños! 🎂🎉 Esperamos que tengas un día increíble.",
-      inactivityEnabled: true,
-      inactivityDays: 30,
+        "Celebra con nosotros y disfruta tu beneficio especial de cumpleaños.",
+      inactivityEnabled: false,
+      inactivityDays: 21,
       inactivityMessage:
-        "Ha pasado tiempo desde tu última visita 😊 ¡Te extrañamos! Ven pronto y sigue disfrutando de tus beneficios.",
-      expiryEnabled: true,
+        "Hace tiempo que no nos visitas. Regresa pronto y sigue acumulando beneficios en tu tarjeta.",
+      expiryEnabled: false,
       expiryMessage:
-        "¡Ups! Tu tarjeta ha vencido y queremos que sigas disfrutando de tus beneficios. ✨💳 Renuévala en sucursal.",
-      purchaseEnabled: true,
+        "¡Ups! Tu tarjeta ha vencido y queremos que sigas disfrutando de tus beneficios. Renuévala en sucursal.",
+      purchaseEnabled: false,
       purchaseMessage:
-        "¡Gracias por tu compra! ❤️ Nos encanta verte disfrutar de nuestros productos. ¡Nos vemos pronto!",
+        "¡Gracias por tu compra! Nos encanta verte disfrutar de nuestros productos.",
       geoEnabled: false,
       geoRadiusMeters: 300,
       geoMessage:
-        "Estás muy cerca de nosotros 📍 Pásate hoy y suma en tu tarjeta.",
+        "Estás muy cerca de nosotros. Pásate hoy y suma en tu tarjeta.",
     },
   };
 }

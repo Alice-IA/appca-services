@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { BranchItem } from "@/components/dashboard-branches";
+import { Phase1AutomationsPanel } from "@/components/notifications/phase1-automations-panel";
 import {
   apiRequest,
   formatMinorCurrencyMxn,
@@ -203,61 +204,35 @@ const BENEFIT_OPTIONS: Array<{ id: PromotionBenefitType; label: string }> = [
   { id: "CUSTOM_REWARD", label: "Recompensa personalizada" },
 ];
 
-const AUTOMATION_CATALOG: Array<{
+const UPCOMING_AUTOMATION_CATALOG: Array<{
   type: AutomationTriggerType;
   title: string;
   description: string;
-  defaultTitle: string;
-  defaultMessage: string;
 }> = [
   {
     type: "REWARD_AVAILABLE",
     title: "Premio disponible",
     description: "Avisa al cliente cuando desbloquea una recompensa lista para canjear.",
-    defaultTitle: "¡Tu premio está listo!",
-    defaultMessage: "Ya alcanzaste la meta en tu tarjeta digital. Muéstrala en caja para canjear tu premio.",
-  },
-  {
-    type: "BIRTHDAY",
-    title: "Cumpleaños",
-    description: "Saluda al cliente en su cumpleaños cuando registró su fecha de nacimiento.",
-    defaultTitle: "¡Feliz cumpleaños!",
-    defaultMessage: "Celebra con nosotros esta semana y disfruta tu beneficio de cumpleaños.",
-  },
-  {
-    type: "INACTIVE_CUSTOMER",
-    title: "Clientes inactivos",
-    description: "Invita a regresar a clientes que llevan más de 21 días sin visitarte.",
-    defaultTitle: "¡Te echamos de menos!",
-    defaultMessage: "Visítanos nuevamente y sigue acumulando recompensas en tu tarjeta.",
   },
   {
     type: "NEAR_REWARD",
     title: "Cerca del premio",
     description: "Recuerda al cliente cuando le faltan 1–2 sellos o superó el 80% de puntos.",
-    defaultTitle: "¡Estás muy cerca de tu premio!",
-    defaultMessage: "Te falta muy poco para desbloquear tu siguiente recompensa. ¡Te esperamos!",
   },
   {
     type: "CASHBACK_AVAILABLE",
     title: "Cashback disponible",
     description: "Recuerda a clientes con saldo cashback vigente que pueden usarlo en caja.",
-    defaultTitle: "Tienes saldo cashback disponible",
-    defaultMessage: "Recuerda que puedes usar tu saldo acumulado en tu próxima visita.",
   },
   {
     type: "GOOGLE_REVIEW",
     title: "Solicitud de reseña en Google",
     description: "Invita a clientes satisfechos tras un canje a dejar una reseña.",
-    defaultTitle: "¿Cómo fue tu experiencia?",
-    defaultMessage: "Nos encantaría leer tu opinión en Google Maps. ¡Gracias por tu preferencia!",
   },
   {
     type: "NEARBY_PROXIMITY",
     title: "Proximidad al establecimiento",
     description: "Aviso de ubicación cuando Apple/Google Wallet y el dispositivo lo permiten.",
-    defaultTitle: "Estás cerca de nosotros",
-    defaultMessage: "Pásate hoy y suma en tu tarjeta digital.",
   },
 ];
 
@@ -357,36 +332,6 @@ export function NotificationCenter({
   }, [backendConfigured, businessId, loadCenter]);
 
   const effectiveData = backendConfigured && businessId ? data : null;
-
-  const handleToggleAutomation = async (
-    item: (typeof AUTOMATION_CATALOG)[number],
-    nextEnabled: boolean
-  ) => {
-    if (!businessId || !backendConfigured) return;
-    setErrorMsg(null);
-    setStatusNotice(null);
-    const res = await apiRequest("/api/notifications/automations", {
-      method: "PUT",
-      body: JSON.stringify({
-        businessId,
-        triggerType: item.type,
-        enabled: nextEnabled,
-        templateConfig: {
-          title: item.defaultTitle,
-          message: item.defaultMessage,
-        },
-        channelConfig: { email: true, googleWallet: true, appleWallet: false },
-      }),
-    });
-    if (!res.ok) {
-      setErrorMsg(res.error.message);
-      return;
-    }
-    setStatusNotice(
-      `Automatización «${item.title}» ${nextEnabled ? "activada" : "pausada"}.`
-    );
-    await loadCenter();
-  };
 
   const handleCampaignAction = async (
     campaignId: string,
@@ -832,47 +777,51 @@ export function NotificationCenter({
         </div>
       )}
 
-      {/* TAB 3: AUTOMATIZACIONES (7 triggers clearly separated from manual campaigns) */}
+      {/* TAB 3: AUTOMATIZACIONES (Phase 1 active: Cumpleaños + Última visita) */}
       {tab === "automatizaciones" && (
-        <div className="space-y-3">
-          <p className="text-[12.5px] text-[#17171d]/60">
-            Las automatizaciones se ejecutan por eventos o reglas del negocio y
-            son independientes de las campañas promocionales manuales.
-          </p>
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            {AUTOMATION_CATALOG.map((item) => {
-              const saved = effectiveData?.automations.find(
-                (a) => a.trigger_type === item.type
-              );
-              const enabled = Boolean(saved?.enabled);
-              return (
+        <div className="space-y-5">
+          <div className="space-y-1">
+            <p className="text-[13px] font-semibold text-[#17171d]">
+              Fase 1 activa: Cumpleaños y Última visita
+            </p>
+            <p className="text-[12.5px] text-[#17171d]/60">
+              Las automatizaciones se evalúan en la zona horaria del negocio,
+              exigen consentimiento promocional explícito por canal y no
+              descuentan cuota de campañas manuales. Usa «Ejecución de prueba»
+              antes de activar el envío.
+            </p>
+          </div>
+
+          <Phase1AutomationsPanel
+            businessId={businessId}
+            backendConfigured={backendConfigured}
+            onSaved={() => void loadCenter()}
+          />
+
+          <div className="space-y-2.5 pt-2">
+            <p className="text-[12px] font-semibold uppercase tracking-[0.06em] text-[#17171d]/50">
+              Próximas fases (desactivadas por ahora)
+            </p>
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              {UPCOMING_AUTOMATION_CATALOG.map((item) => (
                 <div
                   key={item.type}
-                  className="flex items-start justify-between gap-3 rounded-2xl border border-[#18181f]/10 bg-white p-4"
+                  className="flex items-start justify-between gap-3 rounded-2xl border border-[#18181f]/8 bg-[#fcf9fa] p-4 opacity-75"
                 >
                   <div>
-                    <p className="text-[14px] font-semibold text-[#17171d]">
+                    <p className="text-[13.5px] font-semibold text-[#17171d]">
                       {item.title}
                     </p>
                     <p className="mt-0.5 text-[12px] leading-relaxed text-[#17171d]/60">
                       {item.description}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    disabled={!backendConfigured}
-                    onClick={() => void handleToggleAutomation(item, !enabled)}
-                    className={`shrink-0 cursor-pointer rounded-full px-3 py-1 text-[11.5px] font-semibold transition-colors disabled:opacity-45 ${
-                      enabled
-                        ? "bg-emerald-100 text-emerald-800"
-                        : "bg-[#f4f1f3] text-[#17171d]/60 hover:bg-[#fef2ed] hover:text-[#c84b28]"
-                    }`}
-                  >
-                    {enabled ? "Activa" : "Inactiva"}
-                  </button>
+                  <span className="shrink-0 rounded-full bg-[#efebed] px-2.5 py-1 text-[11px] font-medium text-[#17171d]/55">
+                    Próximamente
+                  </span>
                 </div>
-              );
-            })}
+              ))}
+            </div>
           </div>
         </div>
       )}

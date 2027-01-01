@@ -519,7 +519,7 @@ export async function processNotificationOutboxEvent(params: {
   const { data: notif, error } = await adminClient.database
     .from("notifications")
     .select(
-      "id, business_id, campaign_id, customer_id, loyalty_account_id, channel, notification_type, title, message, status, deduplication_key, customers(full_name, email), businesses(name), campaigns(status)"
+      "id, business_id, campaign_id, customer_id, loyalty_account_id, channel, notification_type, title, message, status, deduplication_key, customers(full_name, email, status), businesses(name), campaigns(status)"
     )
     .eq("business_id", businessId)
     .eq("id", notificationId)
@@ -563,6 +563,32 @@ export async function processNotificationOutboxEvent(params: {
   ) as PulsoNotificationType;
   const requiredPurpose = resolveConsentPurpose(notifType);
 
+  const cust = (Array.isArray(notif.customers)
+    ? notif.customers[0]
+    : notif.customers) as unknown as {
+    full_name?: string;
+    email?: string | null;
+    status?: string | null;
+  } | null;
+
+  if (cust?.status && cust.status !== "ACTIVE") {
+    const nowIso = new Date(now()).toISOString();
+    await adminClient.database
+      .from("notifications")
+      .update({
+        status: "SKIPPED_NO_CONSENT",
+        error_message: "Cliente inactivo o bloqueado al momento del despacho.",
+      })
+      .eq("id", notificationId);
+    await finalizeCampaignStatusIfComplete({
+      adminClient,
+      businessId,
+      campaignId,
+      nowIso,
+    });
+    return { status: "SKIPPED" };
+  }
+
   // Live pre-dispatch consent re-verification strictly for (channel, requiredPurpose)
   const liveConsentRes = await adminClient.database
     .from("customer_consents")
@@ -579,13 +605,39 @@ export async function processNotificationOutboxEvent(params: {
         null)
       : null;
 
-  if (liveConsentStatus !== "GRANTED") {
+  let walletOperationalRevoked = false;
+  if (
+    liveConsentStatus === "GRANTED" &&
+    requiredPurpose === "PROMOTIONAL" &&
+    (channel === "GOOGLE_WALLET" || channel === "APPLE_WALLET")
+  ) {
+    const opRes = await adminClient.database
+      .from("customer_consents")
+      .select("consent_status")
+      .eq("business_id", businessId)
+      .eq("customer_id", String(notif.customer_id))
+      .eq("channel", channel)
+      .eq("purpose", "OPERATIONAL")
+      .maybeSingle();
+    if (
+      !opRes.error &&
+      opRes.data &&
+      (opRes.data as { consent_status?: ConsentStatus }).consent_status ===
+        "REVOKED"
+    ) {
+      walletOperationalRevoked = true;
+    }
+  }
+
+  if (liveConsentStatus !== "GRANTED" || walletOperationalRevoked) {
     const nowIso = new Date(now()).toISOString();
     await adminClient.database
       .from("notifications")
       .update({
         status: "SKIPPED_NO_CONSENT",
-        error_message: `El cliente no cuenta con consentimiento ${requiredPurpose} explícito y vigente en ${channel} al momento del despacho.`,
+        error_message: walletOperationalRevoked
+          ? `El cliente revocó el permiso operativo en ${channel} al momento del despacho.`
+          : `El cliente no cuenta con consentimiento ${requiredPurpose} explícito y vigente en ${channel} al momento del despacho.`,
       })
       .eq("id", notificationId);
     await finalizeCampaignStatusIfComplete({
@@ -596,11 +648,9 @@ export async function processNotificationOutboxEvent(params: {
     });
     return { status: "SKIPPED" };
   }
-  const cust = notif.customers as unknown as {
-    full_name?: string;
-    email?: string | null;
-  } | null;
-  const biz = notif.businesses as unknown as { name?: string } | null;
+  const biz = (Array.isArray(notif.businesses)
+    ? notif.businesses[0]
+    : notif.businesses) as unknown as { name?: string } | null;
 
   try {
     if (channel === "EMAIL") {
