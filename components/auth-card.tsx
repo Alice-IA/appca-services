@@ -2,11 +2,12 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { AppcaWordmark } from "@/components/appca-wordmark";
 import { LanguageSwitcher } from "@/components/language-switcher";
 import { useLocale } from "@/components/locale-provider";
 import { apiRequest } from "@/lib/api/dashboard-client";
+import { getCountryOptions } from "@/lib/config/countries";
 import { getLandingUrl } from "@/lib/config/public-urls";
 import { isInsForgePublicConfigured } from "@/lib/insforge";
 import { AUTH_COPY, HERO_COPY } from "@/lib/translations";
@@ -84,6 +85,7 @@ export function AuthCard({
   const backendConfigured = isInsForgePublicConfigured();
   const copy = AUTH_COPY[locale];
   const heroCopy = HERO_COPY[locale];
+  const countryOptions = useMemo(() => getCountryOptions(locale), [locale]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -435,17 +437,24 @@ export function AuthCard({
                         <label htmlFor="country" className={LABEL_CLASS}>
                           {copy.countryLabel}
                         </label>
-                        <input
+                        <select
                           id="country"
                           name="country"
-                          type="text"
                           required
-                          autoComplete="country-name"
+                          autoComplete="country"
                           value={country}
                           onChange={(e) => setCountry(e.target.value)}
-                          placeholder={copy.countryPlaceholder}
-                          className={INPUT_CLASS}
-                        />
+                          className={`${INPUT_CLASS} cursor-pointer ${
+                            country ? "text-[#17171d]" : "text-[#17171d]/55"
+                          }`}
+                        >
+                          <option value="">{copy.countryPlaceholder}</option>
+                          {countryOptions.map((option) => (
+                            <option key={option.code} value={option.code}>
+                              {option.name}
+                            </option>
+                          ))}
+                        </select>
                       </div>
                       <div>
                         <label htmlFor="phone" className={LABEL_CLASS}>

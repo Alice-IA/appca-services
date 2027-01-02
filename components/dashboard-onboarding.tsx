@@ -3,6 +3,7 @@
 import { Building2, MapPin, ArrowRight } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { apiRequest } from "@/lib/api/dashboard-client";
+import { BUSINESS_INDUSTRY_OPTIONS } from "@/lib/config/business-industries";
 
 export interface DashboardOnboardingProps {
   userEmail: string | null;
@@ -17,7 +18,7 @@ export function DashboardOnboarding({
   onCompleted,
 }: DashboardOnboardingProps) {
   const [name, setName] = useState("");
-  const [industry, setIndustry] = useState("Cafetería / Restaurante");
+  const [industry, setIndustry] = useState("");
   const [branchName, setBranchName] = useState("Sucursal Principal");
   const [branchAddress, setBranchAddress] = useState("");
   const [phone, setPhone] = useState("");
@@ -105,17 +106,28 @@ export function DashboardOnboarding({
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
-              <label className="mb-1.5 block text-[12.5px] font-medium text-[#17171d]/80">
+              <label
+                htmlFor="onboarding-industry"
+                className="mb-1.5 block text-[12.5px] font-medium text-[#17171d]/80"
+              >
                 Giro comercial
               </label>
-              <input
-                type="text"
-                maxLength={80}
+              <select
+                id="onboarding-industry"
+                name="industry"
                 value={industry}
                 onChange={(e) => setIndustry(e.target.value)}
-                placeholder="Cafetería, Barbería..."
-                className={INPUT_CLASS}
-              />
+                className={`${INPUT_CLASS} cursor-pointer ${
+                  industry ? "text-[#17171d]" : "text-[#17171d]/55"
+                }`}
+              >
+                <option value="">Selecciona un giro</option>
+                {BUSINESS_INDUSTRY_OPTIONS.map((option) => (
+                  <option key={option} value={option}>
+                    {option}
+                  </option>
+                ))}
+              </select>
             </div>
             <div>
               <label className="mb-1.5 block text-[12.5px] font-medium text-[#17171d]/80">
